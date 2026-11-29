@@ -5,16 +5,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import sys
 import time
 import uuid
 
-from batch_data import fingerprint, public_case, read_cases, split_cases, treatment_metrics
+from batch_data import fingerprint, public_case, read_cases, split_cases
 from model_client import ModelClient, load_env
 from offline_memory import OfflineMemory
 from vision_loop import run_episode
+from evaluation import metrics, agreed
+from experience_learning import harvest, admission
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -55,130 +56,284 @@ def lock(directory):
         path.unlink(missing_ok=True)
 
 
-def cause_category(value):
-    for word in ('氟斑', '龋性', '发育性', 'MIH', '矿化不全'):
-        if word.lower() in value.lower():
-            return 'developmental' if word in ('发育性', 'MIH', '矿化不全') else word
-    return re.sub(r'\s', '', value).lower()
-
-
-def metrics(prediction, labels):
-    return {'etiology_category_match': bool(prediction['etiology']) and cause_category(prediction['etiology']) == cause_category(labels['病因']),
-            'etiology_full_text_match': re.sub(r'\s', '', prediction['etiology']) == re.sub(r'\s', '', labels['病因']),
-            'treatment': treatment_metrics(prediction['treatment'], labels['治疗方案'])}
-
-
 def prepare(args):
     rows, excluded, headers = read_cases(args.workbook, args.images, args.sheet)
     data_hash = fingerprint({'workbook': hashlib.sha256(args.workbook.read_bytes()).hexdigest(),
                              'images': {c['id']: [i['sha256'] for i in c['images']] for c in rows}})
-    split = {'version': 3, 'dataset_hash': data_hash, 'seed': args.seed, 'test_ratio': args.test_ratio,
+    split = {'version': 4, 'dataset_hash': data_hash, 'seed': args.seed, 'test_ratio': args.test_ratio,
              'split': split_cases(rows, args.seed, args.test_ratio), 'excluded': excluded, 'headers': headers}
+    training = [r for r in rows if r['id'] in split['split']['train']]
+    learning = {'sources': split['split']['train'], 'validation': []}
+    if args.validation_ratio and len(training) >= 2:
+        try:
+            inner = split_cases(training, args.seed + 1, args.validation_ratio)
+            learning = {'sources': inner['train'], 'validation': inner['test']}
+        except ValueError as exc:
+            if 'All cases share images' not in str(exc):
+                raise
+    split['experience'] = learning
     path = args.output / 'split.json'
     if path.exists() and read(path) != split:
         raise ValueError('Dataset or split changed; choose a fresh output directory')
     save(path, split)
     implementation = fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                   for p in Path(__file__).parent.glob('*.py')})
-    config = {'version': 5, 'pipeline': 'four-agent-rerank-feedback', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
+    config = {'version': 6, 'pipeline': 'four-agent-verified-experience', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
               'endpoint_hash': fingerprint(args.base_url), 'max_rounds': args.max_rounds,
               'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k, 'recall_k': args.recall_k,
-              'implementation': implementation}
+              'implementation': implementation, 'experience_rounds': args.experience_rounds,
+              'validation_ratio': args.validation_ratio, 'min_gain_cases': args.min_gain_cases,
+              'experience_model': args.experience_model or args.model,
+              'experience_endpoint_hash': fingerprint(args.experience_base_url or args.base_url)}
     config['hash'] = fingerprint(config)
     path = args.output / args.input_mode / 'config.json'
     if path.exists() and read(path) != config:
         raise ValueError('Input mode or pipeline configuration changed; choose a fresh output directory')
     save(path, config)
     print(json.dumps({'valid_cases': len(rows), 'train': len(split['split']['train']),
-                      'test': len(split['split']['test']), 'input_mode': args.input_mode, 'excluded': excluded}, ensure_ascii=False), flush=True)
+                      'test': len(split['split']['test']), 'memory_sources': len(learning['sources']),
+                      'experience_validation': len(learning['validation']), 'input_mode': args.input_mode, 'excluded': excluded}, ensure_ascii=False), flush=True)
     return {r['id']: r for r in rows}, split, config
 
 
-def run_phase(phase, args, cases, split, config, client):
+def pointer_value(root, config):
+    path = root / 'memory/current.json'
+    value = read(path) if path.exists() else None
+    if value and value['config_hash'] != config['hash']:
+        raise ValueError('Training memory and evaluation config differ')
+    return value
+
+
+def publish(root, db, value, event_id, config):
+    snapshot = root / 'memory' / (event_id.replace(':', '-') + '-' + uuid.uuid4().hex[:10] + '.sqlite3')
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    backup(db, snapshot)
+    result_path = snapshot.with_suffix('.json')
+    save(result_path, value)
+    save(root / 'memory/current.json', {'snapshot': str(snapshot), 'case_id': value.get('case_id'),
+                                     'event_id': event_id, 'result': str(result_path), 'config_hash': config['hash']})
+
+
+def completed(receipt, root, event_id, config):
+    current = pointer_value(root, config)
+    if not receipt.exists() and current and current.get('event_id') == event_id:
+        save(receipt, read(current['result']))
+    if not receipt.exists():
+        return None
+    value = read(receipt)
+    if value['config_hash'] != config['hash']:
+        raise ValueError('Result belongs to another configuration')
+    return value
+
+
+def inference(visible, client, memory, work, args, event_id):
+    return run_episode(visible, client, memory, work, args.max_rounds, args.confidence_threshold,
+                       args.top_k, args.recall_k, persist_feedback=False, episode_id=event_id)
+
+
+def train_case(cid, iteration, args, cases, split, config, client, experience_client=None):
     root = args.output / args.input_mode
-    pointer = root / 'memory/current.json'
-    current = read(pointer) if pointer.exists() else None
-    if phase == 'test' and not current:
+    event_id = f'train:round-{iteration}:case-{cid}'
+    base = root / 'train' if iteration == 0 else root / 'train' / f'round-{iteration}'
+    receipt = base / f'case-{cid}.json'
+    prior = completed(receipt, root, event_id, config)
+    if prior is not None:
+        return prior
+    work = base / f'case-{cid}-{uuid.uuid4().hex[:10]}'
+    work.mkdir(parents=True)
+    memory = None
+    started = time.monotonic()
+    try:
+        db = work / 'memory.sqlite3'
+        current = pointer_value(root, config)
+        if current:
+            backup(current['snapshot'], db)
+        memory = OfflineMemory(db, writable=True)
+        visible = public_case(cases[cid], args.input_mode)
+        save(work / 'input.json', visible)
+        episode = inference(visible, client, memory, work, args, event_id)
+        # Online verdicts only changed the transient overlay. Reference labels first enter
+        # model context here, after complete source-case inference, never in validation/test.
+        learning = harvest(visible, cases[cid]['labels'], episode, memory, experience_client or client, work, split['dataset_hash'], iteration)
+        episode['confirmed_memory_assessments'] = learning['feedback']
+        episode['memory_feedback_persisted'] = learning['status'] != 'no_grounded_evidence'
+        save(work / 'episode.json', episode)
+        prediction = {k: episode['final'][k] for k in ('etiology', 'treatment')}
+        value = {'case_id': cid, 'phase': 'train', 'iteration': iteration, 'input_mode': args.input_mode,
+                 'status': episode['status'], 'rounds': episode['rounds'], 'prediction': prediction,
+                 'labels': cases[cid]['labels'], 'metrics': metrics(prediction, cases[cid]['labels']),
+                 'strict_agreement': agreed(episode, cases[cid]['labels']),
+                 'uncertainties': episode['final']['uncertainties'], 'learning': learning,
+                 'config_hash': config['hash'], 'work': str(work), 'seconds': round(time.monotonic()-started, 3)}
+        value['memory_update'] = memory.remember({**visible, 'labels': cases[cid]['labels']}, episode,
+                                                  split['dataset_hash'], allow_revision=iteration > 0)
+        memory.close()
+        memory = None
+        publish(root, db, value, event_id, config)
+        save(receipt, value)
+        print(f'train/{args.input_mode} round={iteration} case={cid} status={episode["status"]} experience={learning["status"]}', flush=True)
+        return value
+    except Exception as exc:
+        save(work / 'failure.json', {'case_id': cid, 'error': str(exc)})
+        raise
+    finally:
+        if memory:
+            memory.close()
+
+
+def validate_experiences(iteration, args, cases, split, config, client):
+    root = args.output / args.input_mode
+    sources = split['experience']['sources']
+    scope = fingerprint(sources[:args.limit] if getattr(args, 'limit', None) else sources)[:12]
+    event_id = f'validation:round-{iteration}:scope-{scope}'
+    receipt = root / 'validation' / f'round-{iteration}-{scope}.json'
+    prior = completed(receipt, root, event_id, config)
+    if prior is not None:
+        return prior
+    current = pointer_value(root, config)
+    result = {'iteration': iteration, 'phase': 'experience_validation', 'config_hash': config['hash'],
+              'source_scope': scope, 'receipt': str(receipt),
+              'activated': [], 'candidate_refs': [], 'validation_case_ids': split['experience']['validation']}
+    if not current or not split['experience']['validation']:
+        result.update(passed=False, reason='no_disjoint_validation_cases')
+        save(receipt, result)
+        return result
+    frozen = Path(current['snapshot'])
+    frozen_hash = hashlib.sha256(frozen.read_bytes()).hexdigest()
+    with contextlib.closing(OfflineMemory(frozen)) as baseline_memory:
+        candidates = baseline_memory.experiences.candidates()
+        validation_ids = set(split['experience']['validation'])
+        validation_hashes = {i['sha256'] for cid in validation_ids for i in cases[cid]['images']}
+        sources = set(split['experience']['sources'])
+        stored_cases = [json.loads(r[0]) for r in baseline_memory.library.db.execute('SELECT payload FROM cases')]
+        if any(c['source_case_id'] not in sources or validation_hashes.intersection(c['original_hashes']) for c in stored_cases):
+            raise ValueError('Validation leakage: held-out source case/image is present in memory')
+        if any(not set(e['lineage_case_ids']).issubset(sources) or validation_hashes.intersection(e['lineage_image_hashes']) for e in candidates):
+            raise ValueError('Validation leakage: candidate derives from a held-out case/image')
+    refs = [{'id': e['id'], 'version': e['version']} for e in candidates]
+    result['candidate_refs'] = refs
+    if not refs:
+        result.update(passed=False, reason='no_audited_candidates')
+        save(receipt, result)
+        return result
+    work = root / 'validation' / f'round-{iteration}-{uuid.uuid4().hex[:10]}'
+    work.mkdir(parents=True)
+    before, after, labels, used = {}, {}, {}, set()
+    try:
+        for cid in split['experience']['validation']:
+            visible = public_case(cases[cid], args.input_mode)
+            labels[cid] = cases[cid]['labels']
+            for name, preview, output in [('baseline', (), before), ('candidate', refs, after)]:
+                directory = work / name / f'case-{cid}'
+                with contextlib.closing(OfflineMemory(frozen, candidate_refs=preview)) as memory:
+                    episode = inference(visible, client, memory, directory, args, event_id + ':' + name + ':' + cid)
+                save(directory / 'episode.json', episode)
+                output[cid] = episode
+                if name == 'candidate':
+                    used.update((e['id'], e['version']) for s in episode['steps'] for e in s['delivered_experiences'])
+                    used.update((e['id'], e['version']) for v in episode['views'] for e in v.get('guidance_experiences', []))
+        if hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_hash:
+            raise RuntimeError('Validation mutated its frozen source snapshot')
+        gate = admission(before, after, labels, args.min_gain_cases)
+        activated = [r for r in refs if (r['id'], r['version']) in used] if gate['passed'] else []
+        if gate['passed'] and not activated:
+            gate.update(passed=False, reason='candidate_experiences_were_not_used')
+        result.update(gate)
+        result.update(activated=activated, source_snapshot_sha256=frozen_hash, work=str(work),
+                      paired_results={cid: {'baseline': metrics(before[cid]['final'], labels[cid]),
+                                           'candidate': metrics(after[cid]['final'], labels[cid])} for cid in labels})
+        db = work / 'memory.sqlite3'
+        backup(frozen, db)
+        with contextlib.closing(OfflineMemory(db, writable=True)) as memory:
+            with memory.library.transaction():
+                for ref in refs:
+                    memory.experiences.event(ref, 'candidate', event_id + ':' + ref['id'] + ':' + str(ref['version']) + ':tested', gate)
+                if activated:
+                    memory.experiences.promote(activated, event_id, gate)
+        publish(root, db, result, event_id, config)
+        save(receipt, result)
+        return result
+    except Exception as exc:
+        save(work / 'failure.json', {'error': str(exc)})
+        raise
+
+
+def summary(results, phase, args, planned_count):
+    n = len(results)
+    return {'phase': phase, 'input_mode': args.input_mode, 'count': n, 'planned_count': planned_count,
+            'partial': n < planned_count,
+            'etiology_category_accuracy': sum(v['metrics']['etiology_category_match'] for v in results)/n if n else None,
+            'etiology_structured_accuracy': sum(v['metrics']['etiology_structured_match'] for v in results)/n if n else None,
+            'etiology_full_text_accuracy': sum(v['metrics']['etiology_full_text_match'] for v in results)/n if n else None,
+            'treatment_exact_match': sum(v['metrics']['treatment']['normalized_exact_match'] for v in results)/n if n else None,
+            'treatment_component_f1': sum(v['metrics']['treatment']['component_f1'] for v in results)/n if n else None,
+            'unresolved_rate': sum(v['status'] != 'resolved' for v in results)/n if n else None,
+            'mean_rounds': sum(v['rounds'] for v in results)/n if n else None,
+            'note': 'Reference-label agreement only; not clinical correctness or treatment success.'}
+
+
+def run_phase(phase, args, cases, split, config, client, experience_client=None):
+    root = args.output / args.input_mode
+    if phase == 'train':
+        all_sources = split['experience']['sources']
+        sources = all_sources[:args.limit] if args.limit else all_sources
+        latest, rounds = {}, []
+        for iteration in range(args.experience_rounds):
+            targets = sources if iteration == 0 else [cid for cid in sources if not latest[cid]['strict_agreement']]
+            if not targets:
+                break
+            for cid in targets:
+                latest[cid] = train_case(cid, iteration, args, cases, split, config, client, experience_client)
+            validation = validate_experiences(iteration, args, cases, split, config, client)
+            rounds.append({'iteration': iteration, 'case_ids': targets, 'validation': validation})
+        result = summary(list(latest.values()), phase, args, len(all_sources))
+        result.update(experience_rounds=rounds, validation_count=len(split['experience']['validation']))
+        save(root / 'train/summary.json', result)
+        return result
+    current = pointer_value(root, config)
+    if not current:
         raise ValueError('Test requires the training memory: run train.py first with the same input mode')
-    frozen = Path(current['snapshot']) if current else None
-    frozen_hash = hashlib.sha256(frozen.read_bytes()).hexdigest() if frozen else None
-    if phase == 'test':
-        if current['config_hash'] != config['hash']:
-            raise ValueError('Training memory and evaluation config differ')
-        stamp = root / 'test/frozen.json'
-        marker = {'snapshot': str(frozen), 'sha256': frozen_hash}
-        if stamp.exists() and read(stamp) != marker:
-            raise ValueError('Evaluation is already bound to another training snapshot')
-        save(stamp, marker)
-    ids = split['split'][phase][:args.limit] if args.limit else split['split'][phase]
+    frozen = Path(current['snapshot'])
+    frozen_hash = hashlib.sha256(frozen.read_bytes()).hexdigest()
+    marker = {'snapshot': str(frozen), 'sha256': frozen_hash}
+    stamp = root / 'test/frozen.json'
+    if stamp.exists() and read(stamp) != marker:
+        raise ValueError('Evaluation is already bound to another training snapshot')
+    save(stamp, marker)
+    ids = split['split']['test'][:args.limit] if args.limit else split['split']['test']
     results = []
-    for index, cid in enumerate(ids):
-        receipt = root / phase / f'case-{cid}.json'
-        if phase == 'train' and not receipt.exists() and pointer.exists():
-            committed = read(pointer)
-            if committed['case_id'] == cid:
-                save(receipt, read(committed['result']))
+    for cid in ids:
+        receipt = root / 'test' / f'case-{cid}.json'
         if receipt.exists():
             value = read(receipt)
             if value['config_hash'] != config['hash']:
                 raise ValueError('Result belongs to another configuration')
-            results.append(value)
-            continue
-        work = root / phase / f'case-{cid}-{uuid.uuid4().hex[:10]}'
-        work.mkdir(parents=True)
-        visible = public_case(cases[cid], args.input_mode)
-        save(work / 'input.json', visible)
-        started = time.monotonic()
-        memory = None
-        try:
-            if phase == 'train':
-                db = work / 'memory.sqlite3'
-                if pointer.exists():
-                    backup(read(pointer)['snapshot'], db)
-                memory = OfflineMemory(db, writable=True)
-            else:
-                memory = OfflineMemory(frozen, writable=False)
-            episode = run_episode(visible, client, memory, work, args.max_rounds, args.confidence_threshold, args.top_k, args.recall_k)
-            save(work / 'episode.json', episode)
-            prediction = {'etiology': episode['final']['etiology'], 'treatment': episode['final']['treatment']}
-            value = {'case_id': cid, 'phase': phase, 'input_mode': args.input_mode, 'status': episode['status'],
-                     'rounds': episode['rounds'], 'prediction': prediction, 'labels': cases[cid]['labels'],
-                     'uncertainties': episode['final']['uncertainties'], 'metrics': metrics(prediction, cases[cid]['labels']),
-                     'seconds': round(time.monotonic() - started, 3), 'config_hash': config['hash'], 'work': str(work)}
-            if phase == 'train':
-                value['memory_update'] = memory.remember({**visible, 'labels': cases[cid]['labels']}, episode, split['dataset_hash'])
-                memory.close()
-                memory = None
-                snapshot = root / 'memory' / f'after-{cid}-{uuid.uuid4().hex[:10]}.sqlite3'
-                snapshot.parent.mkdir(parents=True, exist_ok=True)
-                backup(db, snapshot)
-                result_path = snapshot.with_suffix('.json')
-                save(result_path, value)
-                save(pointer, {'snapshot': str(snapshot), 'case_id': cid, 'result': str(result_path),
-                               'config_hash': config['hash']})
-            save(receipt, value)
-            results.append(value)
-            print(f'{phase}/{args.input_mode} {index+1}/{len(ids)} case={cid} status={episode["status"]} rounds={episode["rounds"]}', flush=True)
-        except Exception as exc:
-            save(work / 'failure.json', {'case_id': cid, 'error': str(exc)})
-            raise
-        finally:
-            if memory:
-                memory.close()
-        if phase == 'test' and hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_hash:
+        else:
+            work = root / 'test' / f'case-{cid}-{uuid.uuid4().hex[:10]}'
+            work.mkdir(parents=True)
+            visible = public_case(cases[cid], args.input_mode)
+            save(work / 'input.json', visible)
+            try:
+                with contextlib.closing(OfflineMemory(frozen)) as memory:
+                    episode = inference(visible, client, memory, work, args, 'test:' + cid)
+                save(work / 'episode.json', episode)
+                prediction = {k: episode['final'][k] for k in ('etiology', 'treatment')}
+                value = {'case_id': cid, 'phase': phase, 'status': episode['status'], 'rounds': episode['rounds'],
+                         'prediction': prediction, 'labels': cases[cid]['labels'],
+                         'uncertainties': episode['final']['uncertainties'], 'metrics': metrics(prediction, cases[cid]['labels']),
+                         'config_hash': config['hash'], 'work': str(work)}
+                save(receipt, value)
+            except Exception as exc:
+                save(work / 'failure.json', {'case_id': cid, 'error': str(exc)})
+                raise
+        results.append(value)
+        if hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_hash:
             raise RuntimeError('Frozen training memory changed during testing')
-    n = len(results)
-    summary = {'phase': phase, 'input_mode': args.input_mode, 'count': n,
-               'planned_count': len(split['split'][phase]), 'partial': n < len(split['split'][phase]),
-               'etiology_category_accuracy': sum(v['metrics']['etiology_category_match'] for v in results) / n if n else None,
-               'treatment_exact_match': sum(v['metrics']['treatment']['normalized_exact_match'] for v in results) / n if n else None,
-               'treatment_component_f1': sum(v['metrics']['treatment']['component_f1'] for v in results) / n if n else None,
-               'unresolved_rate': sum(v['status'] != 'resolved' for v in results) / n if n else None,
-               'mean_rounds': sum(v['rounds'] for v in results) / n if n else None,
-               'frozen_memory_sha256': frozen_hash if phase == 'test' else None,
-               'note': 'Reference-label agreement only; not clinical correctness or real treatment success.'}
-    save(root / phase / 'summary.json', summary)
-    return summary
+    result = summary(results, phase, args, len(split['split']['test']))
+    result['frozen_memory_sha256'] = frozen_hash
+    result['training_memory_partial'] = not (root / 'train/summary.json').exists() or read(root / 'train/summary.json')['partial']
+    save(root / 'test/summary.json', result)
+    return result
 
 
 def main(phase, argv=None):
@@ -198,12 +353,19 @@ def main(phase, argv=None):
     parser.add_argument('--confidence-threshold', type=float, default=0.75)
     parser.add_argument('--recall-k', type=int, default=10, help='Initial candidate count before model reranking')
     parser.add_argument('--top-k', type=int, default=3, help='Maximum positive-score cases passed to reasoning and region planning')
+    parser.add_argument('--experience-rounds', type=int, default=2, help='Initial pass plus bounded failed-case revisits')
+    parser.add_argument('--validation-ratio', type=float, default=0.2, help='Training-only experience validation holdout; 0 disables activation')
+    parser.add_argument('--min-gain-cases', type=int, default=1, help='Strictly repaired validation cases required for activation')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--base-url', default=os.environ.get('ORAL_MODEL_BASE_URL', os.environ.get('ORAL_BATCH_BASE_URL', 'http://127.0.0.1:8000/v1')))
     parser.add_argument('--model', default=os.environ.get('ORAL_MODEL_NAME', os.environ.get('ORAL_BATCH_MODEL', 'Qwen3-VL-8B-Instruct')))
+    parser.add_argument('--experience-model', default=os.environ.get('ORAL_EXPERIENCE_MODEL_NAME'))
+    parser.add_argument('--experience-base-url', default=os.environ.get('ORAL_EXPERIENCE_MODEL_BASE_URL'))
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args(argv)
+    if not 1 <= args.experience_rounds <= 10 or not 0 <= args.validation_ratio < 1 or args.min_gain_cases < 1:
+        parser.error('Invalid experience round, validation ratio or minimum gain')
     if not 1 <= args.max_rounds <= 12 or not 0 < args.confidence_threshold <= 1 or not 1 <= args.top_k <= args.recall_k <= 20 or args.timeout <= 0 or (args.limit is not None and args.limit < 1):
         parser.error('Invalid round, confidence, top-k, timeout or limit setting')
     args.output, args.workbook, args.images = args.output.resolve(), args.workbook.resolve(), args.images.resolve()
@@ -213,7 +375,11 @@ def main(phase, argv=None):
             if args.dry_run:
                 return 0
             client = ModelClient(args.base_url, args.model, os.environ.get('ORAL_MODEL_API_KEY', os.environ.get('ORAL_BATCH_API_KEY', '')), args.timeout)
-            run_phase(phase, args, cases, split, config, client)
+            experience_client = client
+            if phase == 'train' and (args.experience_model or args.experience_base_url):
+                experience_client = ModelClient(args.experience_base_url or args.base_url, args.experience_model or args.model,
+                    os.environ.get('ORAL_EXPERIENCE_API_KEY', os.environ.get('ORAL_MODEL_API_KEY', os.environ.get('ORAL_BATCH_API_KEY', ''))), args.timeout)
+            run_phase(phase, args, cases, split, config, client, experience_client)
         return 0
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
         print(str(exc), file=sys.stderr)

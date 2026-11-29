@@ -9,10 +9,11 @@ from extensions import reference
 from retrieval import unified
 from schemas import PHENOTYPE
 from store import settings_from_env
+from experience_store import ExperienceStore
 
 
 class OfflineMemory:
-    def __init__(self, path, writable=False, domain='enamel-white-spot'):
+    def __init__(self, path, writable=False, domain='enamel-white-spot', candidate_refs=()):
         self.path, self.writable, self.domain = Path(path).resolve(), writable, domain
         self.settings = settings_from_env({'ORAL_MEMORY_EXPLORATION_RATE': '0.1'})
         if writable:
@@ -30,6 +31,8 @@ class OfflineMemory:
             if app != 0x4D444331 or version != 2:
                 self.library.close()
                 raise ValueError('Not a MedDental case library')
+        self.experiences = ExperienceStore(self.library, writable)
+        self.candidate_refs = list(candidate_refs)
         self.receipts = {}
         self.begin_episode(None)
 
@@ -99,6 +102,9 @@ class OfflineMemory:
         for candidate in unified(records, query, self.settings):
             value = eligible[candidate['lesion']['case_id']]
             packets.append({'case_id': value['case_id'], 'version': value['version'],
+                            'source_case_id': value.get('source_case_id'),
+                            'source_image_hashes': value.get('original_hashes', []),
+                            'experiences': self.experiences.exposed(value.get('source_case_id'), case, self.candidate_refs),
                             'history': value['context'], 'observations': value['phenotype'],
                             'evidence': value.get('evidence', value['phenotype']),
                             'regions': value['regions'], 'prior_case_labels': value.get('labels', {}),
@@ -125,13 +131,14 @@ class OfflineMemory:
         for record in records:
             self.receipts[(episode_id, record['case_id'])] = (receipt['retrieval_id'], reference(record))
 
-    def remember(self, case, episode, dataset_hash):
+    def remember(self, case, episode, dataset_hash, allow_revision=False):
         if not self.writable:
             raise ValueError('Test memory is read-only')
         case_id = 'train-' + case['id']
         old = self.library.db.execute('SELECT payload FROM cases WHERE id=?', (case_id,)).fetchone()
-        if old:
+        if old and not allow_revision:
             raise ValueError('This training case has already been committed')
+        version = json.loads(old['payload'])['version'] + 1 if old else 1
         images = []
         for image in case['images']:
             images.append({'image_id': 'memory-' + image['sha256'][:24], 'path': image['path'],
@@ -144,7 +151,7 @@ class OfflineMemory:
         phenotype.extend(episode['final']['observations'])
         if not phenotype:
             phenotype = ['未取得可靠视觉表征']
-        value = {'case_id': case_id, 'version': 1, 'domain': self.domain,
+        value = {'case_id': case_id, 'version': version, 'domain': self.domain,
                  'source_case_id': case['id'], 'original_hashes': [i['sha256'] for i in case['images']],
                  'phenotype': list(dict.fromkeys(phenotype)), 'context': [case['text'].get('既往史', '未记录')],
                  'evidence': episode['final']['observations'], 'labels': case['labels'],
@@ -163,12 +170,31 @@ class OfflineMemory:
                  'supervision': 'offline_labels', 'observation_source': 'model',
                  'features': {k: [] if k == 'tooth_positions' else 'unknown' for k in PHENOTYPE}}
         with self.library.transaction():
-            self.library.db.execute('INSERT INTO cases(id,version,domain,payload) VALUES(?,?,?,?)',
-                                    (case_id, 1, self.domain, json.dumps(value, ensure_ascii=False)))
+            self.library.db.execute('''INSERT INTO cases(id,version,domain,payload) VALUES(?,?,?,?)
+                                    ON CONFLICT(id) DO UPDATE SET version=excluded.version,payload=excluded.payload''',
+                                    (case_id, version, self.domain, json.dumps(value, ensure_ascii=False)))
             self.library.db.execute('INSERT INTO case_versions VALUES(?,?,?)',
-                                    (case_id, 1, json.dumps(value, ensure_ascii=False)))
+                                    (case_id, version, json.dumps(value, ensure_ascii=False)))
             self.library.index_case(value)
-        return {'case_id': case_id, 'version': 1}
+            if old:
+                # A refreshed case descriptor must not reset its single native utility score.
+                from case_library import record_id
+                rid = record_id(case_id, self.domain, 'lesion')
+                stats = self.library.db.execute('SELECT * FROM memory_stats WHERE patient_id=? AND category=? AND record_id=? AND version=?',
+                                                (self.library.patient_id, 'lesion', rid, version-1)).fetchone()
+                if stats:
+                    values = dict(stats)
+                    values['version'] = version
+                    columns = list(values)
+                    self.library.db.execute('INSERT OR REPLACE INTO memory_stats (' + ','.join(columns) + ') VALUES (' + ','.join('?' for _ in columns) + ')',
+                                            [values[k] for k in columns])
+        return {'case_id': case_id, 'version': version}
+
+    def confirm_feedback(self, episode_id, rows):
+        """The training-only grounded audit supersedes tentative online verdicts."""
+        self.assessments, self.score_overrides = {}, {}
+        self.assess(episode_id, rows, -1)
+        return self.commit_feedback(episode_id)
 
     def feedback(self, episode_id, case_id, verdict, reason):
         if not self.writable or verdict == 'uncertain':

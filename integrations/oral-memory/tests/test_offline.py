@@ -31,6 +31,17 @@ class ScriptedClient:
 
     def complete(self, stage, instruction, payload, images):
         self.calls.append((stage, deepcopy(payload), deepcopy(images)))
+        if payload.get('mode') == 'experience_write':
+            return {'kind': payload['kind'], 'lesson': '根据当前证据核对历史病例差异，避免直接迁移标签',
+                    'conditions': ['可见白色区域且有相关既往史'], 'limitations': ['不能替代未提供的检查'],
+                    'evidence_ids': [payload['evidence_catalog'][0]['id']],
+                    'failure_stage': 'none' if payload['kind'] == 'success' else 'reasoning'}
+        if payload.get('mode') == 'experience_audit':
+            return {'decision': 'approve', 'reason': '经验与来源一致，仍需独立验证',
+                    'evidence_ids': payload['candidate']['evidence_ids'],
+                    'feedback': [{'case_id': cid, 'verdict': 'not_helpful', 'reason': '未提供适用证据',
+                                  'evidence_ids': [payload['evidence_catalog'][0]['id']]}
+                                 for cid in payload['actual_memory_ids']]}
         count = payload.get('round', 1) - 1
         kind = self.actions[min(count, len(self.actions) - 1)]
         if stage == 'visual':

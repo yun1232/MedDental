@@ -67,7 +67,8 @@ def next_route(reasoning, audit, visual, threshold=0.75):
     return 'finish'
 
 
-def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, top_k=3, recall_k=10):
+def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, top_k=3, recall_k=10,
+                persist_feedback=True, episode_id=None):
     if set(case) != {'id', 'text', 'images'}:
         raise ValueError('Only the visible case may enter the inference loop; labels are forbidden')
     if not isinstance(case['text'], dict) or set(case['text']) not in [set(v) for v in INPUT_FIELDS.values()]:
@@ -76,7 +77,8 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         raise ValueError('Use one to three originals and one to twelve inference rounds')
     if not 1 <= top_k <= recall_k <= 20:
         raise ValueError('Use 1 <= top_k <= recall_k <= 20')
-    memory.begin_episode(case['id'])
+    episode_id = episode_id or case['id']
+    memory.begin_episode(episode_id)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     originals = []
@@ -112,7 +114,7 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
     def retrieve(task, questions, step):
         # Re-query the entire eligible library using feedback-adjusted scores every time.
         packets = memory.retrieve(case, findings(current_visual), gaps=questions, top_k=recall_k)
-        memory.delivered(packets, case['id'])
+        memory.delivered(packets, episode_id)
         visible = [{k: v for k, v in p.items() if k != '_images'} for p in packets]
         payload = {'task': 'context', 'patient_text': case['text'], 'visual_analysis': current_visual,
                    'reasoning': result, 'review': audit, 'questions': questions, 'candidates': visible,
@@ -168,7 +170,7 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
              'previous_region_guidance': [{k: v for k, v in view.items() if k != 'path'} for view in views]}, images),
              review_ids)
         model_review = audit
-        score_updates = memory.assess(case['id'], audit['memory_assessments'], step)
+        score_updates = memory.assess(episode_id, audit['memory_assessments'], step)
         route = next_route(result, audit, current_visual, threshold)
         guard = None
         if route == 'reasoning' and audit['decision'] == 'approve':
@@ -177,6 +179,7 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         steps.append({'step': step, 'input_view': views[-1]['id'] if views else None,
                       'visual_pass': len(visual_passes) - 1, 'retrieval_pass': len(retrievals) - 1,
                       'delivered_memories': [p['case_id'] for p in context], 'score_updates': score_updates,
+                      'delivered_experiences': [{'id': e['id'], 'version': e['version']} for p in context for e in p.get('experiences', [])],
                       'result': result, 'review': audit, 'model_review': model_review,
                       'confidence_guard': guard, 'route': route})
         if route == 'finish':
@@ -207,6 +210,9 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
                 stop = 'repeated_view'
                 break
             seen.add(signature)
+            view['guidance_experiences'] = [{'id': e['id'], 'version': e['version']} for packet in context
+                                            if packet['case_id'] in view['memory_ids']
+                                            for e in packet.get('experiences', [])]
             views.append(view)
             inspect(step + 1, questions)
             context, _ = retrieve('context', questions, step + 1)
@@ -221,8 +227,8 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
                                                   *(audit['requests'] if audit['decision'] != 'approve' else [])]))}
     if stop != 'resolved' and not final['uncertainties']:
         final['uncertainties'] = ['未达到收敛条件：' + stop]
-    assessments = memory.commit_feedback(case['id'])
-    return {'case_id': case['id'], 'status': stop, 'baseline': baseline, 'steps': steps,
+    assessments = memory.commit_feedback(episode_id) if persist_feedback else list(memory.assessments.values())
+    return {'case_id': case['id'], 'episode_id': episode_id, 'status': stop, 'baseline': baseline, 'steps': steps,
             'visual_passes': visual_passes, 'retrievals': retrievals, 'views': views,
             'final': final, 'rounds': len(steps), 'memory_assessments': assessments,
-            'memory_feedback_persisted': memory.writable, 'recall_k': recall_k, 'top_k': top_k}
+            'memory_feedback_persisted': memory.writable and persist_feedback, 'recall_k': recall_k, 'top_k': top_k}

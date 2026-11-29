@@ -1,0 +1,24 @@
+digraph Experience {
+ graph [rankdir=TB, bgcolor="white", pad="0.35", nodesep="0.6", ranksep="0.65", fontname="Noto Sans CJK SC", fontsize=23, label="MedDental｜经验生成、验证与迭代", labelloc=t];
+ node [shape=box, style="rounded,filled", fillcolor="#f8fafc", color="#cbd5e1", fontname="Noto Sans CJK SC", fontsize=18, margin="0.22,0.16", penwidth=1.5];
+ edge [fontname="Noto Sans CJK SC", fontsize=14, color="#64748b", arrowsize=0.8, penwidth=1.5];
+ online [label="四角色完成病例推理\n视觉 → 检索10→3 → 推理 → 审查\n当前病例标签不进入在线调用", fillcolor="#e0f2fe", color="#0284c7"];
+ evidence [label="视觉角色：冻结累计有效证据与总结\n保留原图／区域来源；撤回证据不能支持新经验", fillcolor="#e0f2fe"];
+ reasoning [label="推理角色：离线生成成功／纠错经验\n推理结束后才开放训练参考标签\n说明证据、适用条件、错误环节与局限", fillcolor="#dcfce7", color="#16a34a"];
+ review [label="审查角色：来源核验＋确认记忆贡献\n不根据答案补造视觉事实；最多退回重写一次", fillcolor="#ffedd5", color="#ea580c"];
+ pending [label="检索模块：统一库追加候选版本\n去重与传递来源检查；候选不进入正式推理", fillcolor="#ede9fe", color="#7c3aed"];
+ validation [label="独立验证病例：相同快照，配对重放\n仅原有激活经验 vs 临时加入候选\n预测后程序评分；模型不接收验证标签", fillcolor="#fef9c3", color="#ca8a04"];
+ active [label="有严格修复＋逐例无退化\n激活实际使用的经验，保留旧版本历史", fillcolor="#dcfce7", color="#16a34a"];
+ rejected [label="无改进／退化／无依据\n保留草稿或候选，已有激活版本继续使用", fillcolor="#f1f5f9"];
+ next [label="发布新快照 → 下一轮重访失败病例\n测试始终只读，不生成或激活经验", fillcolor="#e0f2fe", color="#0284c7"];
+ online -> evidence -> reasoning -> review;
+ review -> reasoning [label="修改要求", color="#ea580c", constraint=false];
+ review -> pending [label="来源审查通过"];
+ review -> rejected [label="拒绝"];
+ pending -> validation;
+ validation -> active [label="通过"];
+ validation -> rejected [label="未通过"];
+ active -> next;
+ rejected -> next;
+ next -> online [label="本例及其派生经验不参与自身检索", constraint=false, color="#7c3aed"];
+}

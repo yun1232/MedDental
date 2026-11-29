@@ -1,35 +1,45 @@
-# Offline Python verification — 2026-11-29
+# Offline Python verification — experience pipeline v6, 2026-11-29
 
-Pipeline configuration version 5 is `four-agent-rerank-feedback`. Use a fresh output directory after upgrading; old inference receipts/configurations are intentionally not mixed with the new contracts.
+The root Python entry points use four roles with configuration `four-agent-verified-experience` (v6). The implementation independently adapts MAGE's success/failure harvesting, revision history and validate-before-use ideas; the source reference and project-specific differences are in [EXPERIENCE.zh.md](EXPERIENCE.zh.md). No MAGE source is copied and no fifth online role, graph service or parameter training is introduced.
 
-## Verified behavior
+## Automated checks
 
-The Python business suite passes **50 tests**: 16 retained native storage tests and 34 offline application tests. The suite includes the real root train/test CLI against a local synthetic OpenAI-compatible multimodal endpoint, for both history and clinical modes, plus completed-case resume and failure rollback.
+**68 Python tests pass**: 16 native storage tests, 34 retained offline workflow tests and 18 new experience lifecycle tests. The real root train/test CLI is exercised against a synthetic local multimodal API in both history and clinical modes. No paid or real model is called.
 
-New/updated regressions verify:
+New tests cover:
 
-- A library of 12 cases is initially shortened to 10, model-reranked to the correct 3, and zero-score candidates are excluded. Initial-only memories receive no penalty for not being selected.
-- Reasoning-only helpful references receive a real native score increase from 1.0 to 1.1 without any crop. Three repeated judgments in one episode create only one persistent positive event.
-- Negative feedback immediately changes the next full-library selection, including candidates outside the original ten. Native scores stay unchanged until inference ends.
-- A later clear positive judgment can replace a prior tentative penalty; uncertain-only judgments do not create a feedback event. The final clear verdict is persisted once per memory/version/episode.
-- Read-only test memory can adapt its per-case selection through a transient score overlay. The next test case resets that overlay, and the frozen SQLite bytes remain unchanged.
-- Region planning receives only the reranked selected cases and their available historical originals. The actual crop uses the current patient's selected original, never a historical image or a previous crop. Actual regional sponsors remain reviewable even after visual reranking replaces them.
-- Earlier crop evidence remains in the cumulative ledger and can be cited after a later auxiliary view. Explicit retractions remove only named evidence while keeping other valid observations and revision history.
-- Low-confidence approval triggers an explained reasoning retry instead of an unexplained early stop. Missing clinical facts remain unresolved. Visual uncertainty still overrides accidental reviewer approval.
-- Every review assesses exactly the cases actually used for reasoning or executed region guidance; unselected and duplicated feedback is rejected. Current hidden labels do not enter inference or contribution evaluation. No fifth `memory_review` role is called.
+- Correct, grounded completed-source cases produce success candidates; wrong/unresolved cases produce correction candidates. Current reference labels first enter the offline reasoning/review modes after source inference ends.
+- Unsupported/retracted evidence is refused. Source audit can reject or request one rewrite, retaining all rejected and approved revisions.
+- Initial-only candidates are not penalized. Grounded offline review can cancel a tentative online penalty; persistent feedback is deferred until that review finishes.
+- Pending/rejected experiences are absent from normal retrieval. Only explicitly requested audited candidate revisions are visible in validation preview.
+- Repeated content is deduplicated. Case revisions preserve native D and statistics instead of resetting them.
+- Direct and transitive derivative lineage excludes a source case even when the retrieved experience's immediate source ID differs.
+- Read-only test memory refuses experience mutation and harvesting. Candidate preview does not change frozen snapshot bytes.
+- Paired validation requires strict target-agreement repairs with no per-case target/resolution regression. Ties are not promoted. Only actually used candidates are activated.
+- A worse new revision never replaces an existing active revision. Validation ancestry contamination is rejected before a model call.
+- Failed source cases are revisited in bounded rounds with appended case/experience versions. Resuming does not repeat model calls. Extending a partial run creates a new source-scope validation receipt instead of reusing the smaller candidate batch. Snapshot publication before receipt creation is recoverable.
+- Offline audit failures do not publish partial scores/candidates. An optional stronger multimodal teacher receives completed training-source experience calls only, never online inference or validation calls.
+- Etiology agreement handles mixed causes, negations, and explicitly supplied ICDAS/TFI/mDDE/Nyvad fields. Missing or incorrect reference grading is not certified as successful experience.
 
-Retained tests also cover strict input allowlists, hidden-label separation, deterministic image-group splits, actual crop/mask pixels, global originals retained, duplicate/self exclusion, bounded rounds, repeated-view/no-new-evidence stops, source-grounded derivations and cross-role contract validation.
+Retained tests cover strict input allowlists, hidden-label separation, deterministic image-group splits, actual crop/mask pixels, cumulative/retracted visual evidence, all originals retained, correct 10→3 reranking, self/image exclusion, feedback deduplication, bounded retries and low-confidence handling.
 
-Both real-data dry runs pass: **53 valid cases, 42 train / 11 test** at seed 42, for both input modes. These checks validate input/image binding and deterministic splits without a model call.
+## Real-data and source checks
 
-The source-integrity check verifies retained source hashes, dependency patches and entry references. Intentional business-code/document changes and the new data-flow documentation/image sources are included in the updated manifest. No retained upstream Harness/vendor/native runtime was modified.
+Both `history` and `clinical` dry runs pass without model calls: **53 complete cases**, outer split **42 training / 11 final test**, with the training split reserved as **34 memory/experience source cases + 8 experience-validation cases**. Cases and byte-identical image groups remain together.
 
-`git diff --check` passes. No real or paid model experiment was run; no accuracy improvement, calibration improvement, clinical correctness or treatment success is claimed. Existing lexical label-agreement metrics remain unchanged by this workflow update.
+`check_core.py` verifies all retained source hashes, dependency patch references and entry points. The manifest is updated only for intentional business-code, configuration-example, documentation and diagram changes. Retained upstream Harness/vendor/native runtime files are unchanged. `git diff --check` passes.
 
-## Entry points and diagrams
+## Limits of the evidence
 
-- `python train.py --input-mode history --output runs/vision-v5`
-- `python test.py --input-mode history --output runs/vision-v5`
-- `python -m unittest discover -s integrations/oral-memory/tests -v`
-- `python integrations/oral-memory/check_core.py`
-- [Data flow and feedback](DATAFLOW.zh.md), including Mermaid diagrams, PNG, SVG and editable Graphviz source.
+No real-model experiment, accuracy improvement, clinical reliability or treatment success is claimed. Source auditing is model-based; it is not clinician confirmation. Admission is a paired **candidate-group** development-set check, not a per-memory causal proof. The fixed training validation set is used for development selection; final test cases never participate. With small validation sets, the strict gate may leave all new experiences pending. Treatment matching remains a conservative lexical proxy rather than medical semantic equivalence.
+
+## Commands
+
+```sh
+python -m unittest discover -s integrations/oral-memory/tests -v
+python train.py --dry-run --input-mode history --output runs/experience-v6
+python train.py --dry-run --input-mode clinical --output runs/experience-v6
+python integrations/oral-memory/check_core.py
+```
+
+For actual execution remove `--dry-run`, configure the model API, and use the same v6 output and parameters for `test.py`. Training adds source-only offline calls, paired validation and bounded failure revisits; test remains read-only and uses only activated experiences.
