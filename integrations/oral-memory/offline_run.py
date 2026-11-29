@@ -80,9 +80,9 @@ def prepare(args):
     save(path, split)
     implementation = fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                   for p in Path(__file__).parent.glob('*.py')})
-    config = {'version': 4, 'pipeline': 'four-agent-unified-memory', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
+    config = {'version': 5, 'pipeline': 'four-agent-rerank-feedback', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
               'endpoint_hash': fingerprint(args.base_url), 'max_rounds': args.max_rounds,
-              'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k,
+              'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k, 'recall_k': args.recall_k,
               'implementation': implementation}
     config['hash'] = fingerprint(config)
     path = args.output / args.input_mode / 'config.json'
@@ -138,7 +138,7 @@ def run_phase(phase, args, cases, split, config, client):
                 memory = OfflineMemory(db, writable=True)
             else:
                 memory = OfflineMemory(frozen, writable=False)
-            episode = run_episode(visible, client, memory, work, args.max_rounds, args.confidence_threshold, args.top_k)
+            episode = run_episode(visible, client, memory, work, args.max_rounds, args.confidence_threshold, args.top_k, args.recall_k)
             save(work / 'episode.json', episode)
             prediction = {'etiology': episode['final']['etiology'], 'treatment': episode['final']['treatment']}
             value = {'case_id': cid, 'phase': phase, 'input_mode': args.input_mode, 'status': episode['status'],
@@ -196,14 +196,15 @@ def main(phase, argv=None):
     parser.add_argument('--test-ratio', type=float, default=0.2)
     parser.add_argument('--max-rounds', type=int, default=4)
     parser.add_argument('--confidence-threshold', type=float, default=0.75)
-    parser.add_argument('--top-k', type=int, default=5)
+    parser.add_argument('--recall-k', type=int, default=10, help='Initial candidate count before model reranking')
+    parser.add_argument('--top-k', type=int, default=3, help='Maximum positive-score cases passed to reasoning and region planning')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--base-url', default=os.environ.get('ORAL_MODEL_BASE_URL', os.environ.get('ORAL_BATCH_BASE_URL', 'http://127.0.0.1:8000/v1')))
     parser.add_argument('--model', default=os.environ.get('ORAL_MODEL_NAME', os.environ.get('ORAL_BATCH_MODEL', 'Qwen3-VL-8B-Instruct')))
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args(argv)
-    if not 1 <= args.max_rounds <= 12 or not 0 < args.confidence_threshold <= 1 or not 1 <= args.top_k <= 12 or args.timeout <= 0 or (args.limit is not None and args.limit < 1):
+    if not 1 <= args.max_rounds <= 12 or not 0 < args.confidence_threshold <= 1 or not 1 <= args.top_k <= args.recall_k <= 20 or args.timeout <= 0 or (args.limit is not None and args.limit < 1):
         parser.error('Invalid round, confidence, top-k, timeout or limit setting')
     args.output, args.workbook, args.images = args.output.resolve(), args.workbook.resolve(), args.images.resolve()
     try:

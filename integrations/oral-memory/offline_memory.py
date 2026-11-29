@@ -31,11 +31,50 @@ class OfflineMemory:
                 self.library.close()
                 raise ValueError('Not a MedDental case library')
         self.receipts = {}
+        self.begin_episode(None)
+
+    def begin_episode(self, episode_id):
+        """Transient reranking state is isolated even when a connection is reused."""
+        self.episode_id = episode_id
+        self.receipts = {}
+        self.score_bases, self.score_overrides, self.assessments = {}, {}, {}
+
+    def assess(self, episode_id, assessments, step):
+        """Stage one consolidated verdict per memory; never mutate the snapshot here."""
+        if episode_id != self.episode_id:
+            raise ValueError('Memory assessment belongs to another episode')
+        updates = []
+        for item in assessments:
+            cid = item['case_id']
+            if cid not in self.score_bases:
+                raise ValueError('Cannot assess a memory that was not retrieved')
+            before = self.score_overrides.get(cid, self.score_bases[cid])
+            if item['verdict'] == 'uncertain':
+                continue
+            delta = self.settings['decay_step'] * (1 if item['verdict'] == 'helpful' else -1)
+            # Repeated judgments of the same case do not repeatedly reward/penalize it.
+            after = max(self.settings['decay_floor'], round(self.score_bases[cid] + delta, 10))
+            prior = self.assessments.get(cid)
+            self.assessments[cid] = {**item, 'steps': [*(prior['steps'] if prior else []), step],
+                                     'score_before': self.score_bases[cid], 'score_after': after}
+            self.score_overrides[cid] = after
+            updates.append({'case_id': cid, 'before': before, 'after': after, 'verdict': item['verdict']})
+        return updates
+
+    def commit_feedback(self, episode_id):
+        """Training persists final clear verdicts once, after the inference loop ends."""
+        if episode_id != self.episode_id:
+            raise ValueError('Memory feedback belongs to another episode')
+        if self.writable:
+            with self.library.transaction():
+                for item in self.assessments.values():
+                    self.feedback(episode_id, item['case_id'], item['verdict'], item['reason'])
+        return list(self.assessments.values())
 
     def close(self):
         self.library.close()
 
-    def retrieve(self, case, observations=(), gaps=(), top_k=5):
+    def retrieve(self, case, observations=(), gaps=(), top_k=10):
         rows = self.library.db.execute('SELECT payload FROM cases WHERE domain=?', (self.domain,)).fetchall()
         originals = {i['sha256'] for i in case['images']}
         eligible = {}
@@ -46,6 +85,10 @@ class OfflineMemory:
             eligible[value['case_id']] = value
         records = {category: [r for r in self.library.records(category) if r.get('case_id') in eligible]
                    for category in ('lesion', 'experience', 'care', 'doctor')}
+        for record in records['lesion']:
+            cid = record['case_id']
+            self.score_bases.setdefault(cid, record['stats']['decay_score'])
+            record['stats']['decay_score'] = self.score_overrides.get(cid, record['stats']['decay_score'])
         unknown = {'', '/', '未记录', '不明', '未知', 'unknown'}
         history = case['text'].get('既往史', '')
         phenotype = '；'.join([*(v for k, v in case['text'].items() if k != '既往史' and v not in unknown),
@@ -65,6 +108,8 @@ class OfflineMemory:
                             'initial_visual': value.get('initial_visual'), 'final_visual': value.get('final_visual'),
                             'reasoning_summary': value.get('reasoning_summary'),
                             'outcome': value.get('outcome', '未知'),
+                            'inference_status': value.get('inference_status', 'unknown'),
+                            'visual_summary': value.get('visual_summary'),
                             'retrieval_score': candidate['retrieval_score'],
                             'matching_score': candidate['matching_score'],
                             'decay': candidate['lesion']['stats']['decay_score'], '_images': value['images']})
@@ -104,6 +149,8 @@ class OfflineMemory:
                  'phenotype': list(dict.fromkeys(phenotype)), 'context': [case['text'].get('既往史', '未记录')],
                  'evidence': episode['final']['observations'], 'labels': case['labels'],
                  'initial_visual': episode['baseline'], 'final_visual': episode['visual_passes'][-1]['result'],
+                 'inference_status': episode['status'],
+                 'visual_summary': episode['final']['visual_summary'],
                  'reference_rationale': None,
                  'reasoning_summary': {'source': 'model_inference', 'etiology': episode['final']['etiology'],
                                        'treatment': episode['final']['treatment'],

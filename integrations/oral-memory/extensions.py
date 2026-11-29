@@ -172,6 +172,10 @@ class UtilityMixin:
                 self.db.execute("""UPDATE memory_stats SET decay_score=MAX(?,ROUND(decay_score-?,10))
                     WHERE patient_id=? AND category=? AND record_id=? AND version=?""",
                     (self.settings["decay_floor"], self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
+            elif arguments["kind"] == "helpful":
+                self.db.execute("""UPDATE memory_stats SET decay_score=ROUND(decay_score+?,10)
+                    WHERE patient_id=? AND category=? AND record_id=? AND version=?""",
+                    (self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
         return {"idempotent": False, "feedback": arguments["kind"]}
 
     def set_frequency(self, arguments):

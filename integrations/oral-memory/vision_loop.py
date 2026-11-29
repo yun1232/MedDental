@@ -1,10 +1,10 @@
-"""Four separate agents with a bounded evidence-driven offline state machine."""
+"""Four-agent inference with cumulative evidence and episode-local memory feedback."""
 import math
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 from batch_data import INPUT_FIELDS
-from agents import (VISUAL, RETRIEVAL, REASON, AUDIT, UTILITY, fields,
-                    visual_result, retrieval_result, reasoning_result, audit_result)
+from agents import (VISUAL, RETRIEVAL, REASON, AUDIT,
+                    visual_result, retrieval_result, region_result, reasoning_result, audit_result)
 
 
 def make_view(originals, action, directory, step):
@@ -29,8 +29,28 @@ def findings(visual):
     return list(dict.fromkeys(item['finding'] for item in visual['observations']))
 
 
-def next_route(reasoning, audit, visual):
-    # An approval cannot suppress a visual gap raised by the reasoning/visual agent.
+def accumulate_visual(previous, analysis, step, images):
+    """Retain verified observations unless explicitly retracted, with stable provenance."""
+    previous = previous or {'observations': [], 'retracted_evidence': [], 'sources': []}
+    removed = set(analysis['retractions'])
+    active = [dict(o) for o in previous['observations'] if o['evidence_id'] not in removed]
+    retired = [*previous['retracted_evidence'],
+               *[{**o, 'retracted_step': step} for o in previous['observations'] if o['evidence_id'] in removed]]
+    known = {(o['image_id'], o['finding'], tuple(o['box'])) for o in active}
+    next_id = 1 + max((int(o['evidence_id'].split('-')[1]) for o in [*active, *retired]), default=0)
+    for observation in analysis['observations']:
+        key = (observation['image_id'], observation['finding'], tuple(observation['box']))
+        if key not in known:
+            active.append({**observation, 'evidence_id': f'evidence-{next_id}', 'first_step': step})
+            next_id += 1
+            known.add(key)
+    sources = {i['id']: i for i in previous['sources']}
+    sources.update({i['id']: {k: v for k, v in i.items() if k != 'path'} for i in images})
+    return {**analysis, 'observations': active, 'retracted_evidence': retired, 'sources': list(sources.values())}
+
+
+def next_route(reasoning, audit, visual, threshold=0.75):
+    # Visual gaps remain the highest priority even if diagnostic review approves.
     kinds = {u['kind'] for u in reasoning['uncertainties']}
     if audit['decision'] == 'visual' or 'visual' in kinds or visual['conflicts'] or visual['uncertainties']:
         return 'visual'
@@ -38,18 +58,25 @@ def next_route(reasoning, audit, visual):
         return 'unresolved'
     if audit['decision'] == 'retrieve' or 'memory' in kinds:
         return 'retrieve'
+    if 'clinical' in kinds:
+        return 'unresolved'
     if audit['decision'] == 'reasoning' or 'reasoning' in kinds:
+        return 'reasoning'
+    if reasoning['confidence'] < threshold or not reasoning['etiology'].strip() or not reasoning['treatment'].strip():
         return 'reasoning'
     return 'finish'
 
 
-def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, top_k=5):
+def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, top_k=3, recall_k=10):
     if set(case) != {'id', 'text', 'images'}:
         raise ValueError('Only the visible case may enter the inference loop; labels are forbidden')
     if not isinstance(case['text'], dict) or set(case['text']) not in [set(v) for v in INPUT_FIELDS.values()]:
         raise ValueError('Patient text must match the history or clinical field allowlist exactly')
     if not 1 <= len(case['images']) <= 3 or not 1 <= max_rounds <= 12:
         raise ValueError('Use one to three originals and one to twelve inference rounds')
+    if not 1 <= top_k <= recall_k <= 20:
+        raise ValueError('Use 1 <= top_k <= recall_k <= 20')
+    memory.begin_episode(case['id'])
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     originals = []
@@ -69,40 +96,50 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         return [*originals, *([{k: v for k, v in views[-1].items() if k != 'memory_ids'}] if views else [])]
 
     def inspect(step, questions):
-        nonlocal current_visual, known_findings, stale
+        nonlocal current_visual, stale
         images = current_images()
         analysis = visual_result(client.complete('visual', VISUAL,
             {'patient_text': case['text'], 'previous_visual': current_visual,
-             'focus_questions': questions, 'round': step + 1}, images), {i['id'] for i in images})
+             'focus_questions': questions, 'round': step + 1}, images), {i['id'] for i in images}, current_visual)
         new = set(findings(analysis)) - known_findings
-        stale = stale + 1 if step and not new else 0
+        stale = stale + 1 if step and not new and not analysis['retractions'] else 0
         known_findings.update(findings(analysis))
-        current_visual = analysis
-        visual_passes.append({'step': step, 'input_view': views[-1]['id'] if views else None, 'result': analysis})
-        return analysis
+        current_visual = accumulate_visual(current_visual, analysis, step, images)
+        visual_passes.append({'step': step, 'input_view': views[-1]['id'] if views else None,
+                              'delta': analysis, 'result': current_visual})
+        return current_visual
 
     def retrieve(task, questions, step):
-        # Exactly one native candidate pool regardless of the caller or current route.
-        packets = memory.retrieve(case, findings(current_visual), gaps=questions, top_k=top_k)
+        # Re-query the entire eligible library using feedback-adjusted scores every time.
+        packets = memory.retrieve(case, findings(current_visual), gaps=questions, top_k=recall_k)
         memory.delivered(packets, case['id'])
         visible = [{k: v for k, v in p.items() if k != '_images'} for p in packets]
-        images = current_images()
-        for packet in packets[:2]:
-            for index, prior in enumerate(packet['_images']):
-                if Path(prior['path']).is_file():
-                    path = directory / f'historical-{packet["case_id"]}-{index}.png'
-                    with Image.open(prior['path']) as source:
-                        ImageOps.exif_transpose(source).convert('RGB').save(path, format='PNG')
-                    images.append({'id': f'historical-{packet["case_id"]}-{index}',
-                                   'kind': 'historical_reference', 'case_id': packet['case_id'],
-                                   'image_index': index, 'path': str(path)})
-        response = client.complete('retrieval', RETRIEVAL,
-            {'task': task, 'patient_text': case['text'], 'visual_analysis': current_visual,
-             'reasoning': result, 'review': audit, 'questions': questions, 'candidates': visible,
-             'round': step + 1}, images)
-        related, action = retrieval_result(response, packets, len(originals), task)
+        payload = {'task': 'context', 'patient_text': case['text'], 'visual_analysis': current_visual,
+                   'reasoning': result, 'review': audit, 'questions': questions, 'candidates': visible,
+                   'round': step + 1, 'selected_limit': top_k}
+        response = client.complete('retrieval', RETRIEVAL, payload, current_images())
+        related, action = retrieval_result(response, packets, len(originals), top_k=top_k)
+        if task == 'visual':
+            # Region planning sees only the reranked winners, and all their available originals.
+            selected = {p['case_id'] for p in related}
+            images = current_images()
+            for packet in packets:
+                if packet['case_id'] not in selected:
+                    continue
+                for index, prior in enumerate(packet['_images']):
+                    if Path(prior['path']).is_file():
+                        path = directory / f'historical-{packet["case_id"]}-{index}.png'
+                        with Image.open(prior['path']) as source:
+                            ImageOps.exif_transpose(source).convert('RGB').save(path, format='PNG')
+                        images.append({'id': f'historical-{packet["case_id"]}-{index}',
+                                       'kind': 'historical_reference', 'case_id': packet['case_id'],
+                                       'image_index': index, 'path': str(path)})
+            action = region_result(client.complete('retrieval', RETRIEVAL,
+                {**payload, 'task': 'visual', 'candidates': related}, images), related, len(originals))
         retrievals.append({'step': step, 'task': task, 'questions': questions,
-                           'candidate_ids': [p['case_id'] for p in packets], 'related_cases': related, 'action': action})
+                           'candidate_ids': [p['case_id'] for p in packets], 'related_cases': related,
+                           'selected_ids': [p['case_id'] for p in related], 'reranking': response['cases'],
+                           'action': action})
         return related, action
 
     baseline = inspect(0, [])
@@ -114,19 +151,36 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
             {'patient_text': case['text'], 'visual_analysis': current_visual, 'related_cases': context,
              'previous_reasoning': result, 'review_feedback': audit, 'round': step + 1,
              'remaining_rounds': max_rounds - step - 1}, images),
-             {i['id'] for i in images} | {p['case_id'] for p in context})
+             {o['image_id'] for o in current_visual['observations']} | {i['id'] for i in images}
+             | {p['case_id'] for p in context})
+        guidance_cases = {}
+        for view in views:
+            for retrieval in retrievals:
+                if retrieval['step'] == view['inference_step'] and retrieval['task'] == 'visual':
+                    for packet in retrieval['related_cases']:
+                        if packet['case_id'] in view['memory_ids']:
+                            guidance_cases[packet['case_id']] = packet
+        review_ids = {p['case_id'] for p in context} | guidance_cases.keys()
         audit = audit_result(client.complete('review', AUDIT,
             {'patient_text': case['text'], 'visual_analysis': current_visual, 'related_cases': context,
-             'reasoning': result, 'round': step + 1}, images))
-        route = next_route(result, audit, current_visual)
+             'reasoning': result, 'round': step + 1, 'confidence_threshold': threshold,
+             'region_guidance_cases': list(guidance_cases.values()),
+             'previous_region_guidance': [{k: v for k, v in view.items() if k != 'path'} for view in views]}, images),
+             review_ids)
+        model_review = audit
+        score_updates = memory.assess(case['id'], audit['memory_assessments'], step)
+        route = next_route(result, audit, current_visual, threshold)
+        guard = None
+        if route == 'reasoning' and audit['decision'] == 'approve':
+            guard = '审查通过但置信度不足或预测为空：请解释原因并明确视觉、病例、推理或临床信息缺口，不能仅提高自报置信度。'
+            audit = {**audit, 'decision': 'reasoning', 'requests': [guard], 'reason': guard}
         steps.append({'step': step, 'input_view': views[-1]['id'] if views else None,
                       'visual_pass': len(visual_passes) - 1, 'retrieval_pass': len(retrievals) - 1,
-                      'delivered_memories': [p['case_id'] for p in context],
-                      'result': result, 'review': audit, 'route': route})
+                      'delivered_memories': [p['case_id'] for p in context], 'score_updates': score_updates,
+                      'result': result, 'review': audit, 'model_review': model_review,
+                      'confidence_guard': guard, 'route': route})
         if route == 'finish':
-            stop = ('resolved' if audit['decision'] == 'approve' and not result['uncertainties']
-                    and result['confidence'] >= threshold and result['etiology'].strip()
-                    and result['treatment'].strip() else 'unresolved')
+            stop = 'resolved'
             break
         if route == 'unresolved':
             blockers.append(audit['reason'])
@@ -155,46 +209,20 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
             seen.add(signature)
             views.append(view)
             inspect(step + 1, questions)
-            # Updated visual evidence also updates case applicability before reasoning.
             context, _ = retrieve('context', questions, step + 1)
         elif route == 'retrieve':
             context, _ = retrieve('context', questions, step + 1)
-        # A reasoning-only correction reuses current visual evidence and case context.
-    final = {**result, 'observations': findings(current_visual),
-             'uncertainty_details': result['uncertainties'],
+        # A reasoning-only correction reuses evidence and the selected cases.
+    final = {**result, 'observations': findings(current_visual), 'visual_summary': current_visual['summary'],
+             'visual_evidence': current_visual['observations'], 'uncertainty_details': result['uncertainties'],
              'uncertainties': list(dict.fromkeys([*(u['question'] for u in result['uncertainties']),
                                                   *current_visual['conflicts'], *current_visual['uncertainties'], *blockers,
                                                   *(audit['conflicts'] if audit['decision'] != 'approve' else []),
                                                   *(audit['requests'] if audit['decision'] != 'approve' else [])]))}
     if stop != 'resolved' and not final['uncertainties']:
         final['uncertainties'] = ['未达到收敛条件：' + stop]
-    episode = {'case_id': case['id'], 'status': stop, 'baseline': baseline, 'steps': steps,
-               'visual_passes': visual_passes, 'retrievals': retrievals, 'views': views,
-               'final': final, 'rounds': len(steps), 'memory_assessments': []}
-    used = {cid for view in views for cid in view['memory_ids']}
-    if memory.writable and used:
-        # Deliberately exclude predictions, audit verdicts and all labels from this context.
-        payload = {'initial_observation': baseline,
-                   'regions': [{k: v for k, v in view.items() if k != 'path'} for view in views],
-                   'region_judgments': [p for p in visual_passes if p['input_view']],
-                   'used_memory_ids': sorted(used)}
-        assessment = client.complete('memory_review', UTILITY, payload,
-            [*originals, *[{k: v for k, v in view.items() if k != 'memory_ids'} for view in views]])
-        fields(assessment, 'assessments', 'memory review')
-        rows = assessment['assessments']
-        if not isinstance(rows, list) or any(not isinstance(a, dict) or not isinstance(a.get('case_id'), str) for a in rows):
-            raise ValueError('Invalid memory utility assessments')
-        if {a['case_id'] for a in rows} != used or len(rows) != len(used):
-            raise ValueError('Visual memory review must cover exactly the actually used cases')
-        for item in rows:
-            fields(item, 'case_id verdict reason steps', 'visual memory assessment')
-            if item['verdict'] not in ('helpful', 'not_helpful', 'uncertain') or not isinstance(item['reason'], str) or not item['reason'].strip():
-                raise ValueError('Invalid visual memory assessment')
-            allowed = {v['inference_step'] for v in views if item['case_id'] in v['memory_ids']}
-            if not isinstance(item['steps'], list) or not item['steps'] or any(type(n) is not int or n not in allowed for n in item['steps']):
-                raise ValueError('Memory assessment references an untested region')
-        # Validate the entire review before applying any feedback.
-        for item in rows:
-            memory.feedback(case['id'], item['case_id'], item['verdict'], item['reason'])
-        episode['memory_assessments'] = rows
-    return episode
+    assessments = memory.commit_feedback(case['id'])
+    return {'case_id': case['id'], 'status': stop, 'baseline': baseline, 'steps': steps,
+            'visual_passes': visual_passes, 'retrievals': retrievals, 'views': views,
+            'final': final, 'rounds': len(steps), 'memory_assessments': assessments,
+            'memory_feedback_persisted': memory.writable, 'recall_k': recall_k, 'top_k': top_k}

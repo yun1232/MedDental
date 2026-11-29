@@ -1,17 +1,35 @@
-# Offline Python verification — 2026-11-28
+# Offline Python verification — 2026-11-29
 
-The application was replaced with direct Python entry points (`train.py`, `test.py`). Patient/doctor portals, patient simulation, questionnaire routing, the medical Harness bridge and Node SDK batch launchers were removed. Retained upstream Harness/vendor packages were not rewritten.
+Pipeline configuration version 5 is `four-agent-rerank-feedback`. Use a fresh output directory after upgrading; old inference receipts/configurations are intentionally not mixed with the new contracts.
 
-Validation uses 16 retained native storage tests and 22 offline application tests (38 total, passing). The tests exercise strict field allowlists and two hidden labels; deterministic case/image splits; actual crop and mask pixels; unchanged original images; repeated-region and no-new-evidence stopping; real native case publication/retrieval/decay; current-case and identical-image exclusion; SQLite read-only evaluation; failure rollback; and completed-case resume without repeated model calls.
+## Verified behavior
 
-An end-to-end regression starts a synthetic local OpenAI-compatible model endpoint, then executes the real root `train.py` and `test.py` commands for BOTH `history` and `clinical` modes. Each episode follows visual -> unified retrieval -> reasoning -> diagnostic review; visual gaps route through retrieval region planning, an actual crop/mask, fresh visual analysis and updated case derivations. Both CLI input modes pass. Runtime uses Python and direct model API calls, with no project frontend/backend, Node/SDK or patient/doctor service. The synthetic endpoint is test infrastructure only.
+The Python business suite passes **50 tests**: 16 retained native storage tests and 34 offline application tests. The suite includes the real root train/test CLI against a local synthetic OpenAI-compatible multimodal endpoint, for both history and clinical modes, plus completed-case resume and failure rollback.
 
-Additional regressions cover diagnostic review on every train/test round; reviewer visual conflicts when reasoning is already confident; reasoning uncertainty overriding reviewer approval; reasoning-only corrections with no extra visual/retrieval call; case-retrieval retries using the current gap without a crop; unified visual recall even when history is unknown; multiple originals with a crop from the selected original; provenance-preserving case derivations; rejecting fabricated source evidence and cross-role output fields; per-region visual judgments saved into memory; and utility review receiving visual evidence rather than predictions/audit verdicts/labels.
+New/updated regressions verify:
 
-The supplied workbook was validated in both input modes: 53 complete labeled cases, 42 training and 11 test cases at seed 42. Current-case 病因 and 治疗方案 remain targets; 边界 and all unlisted text columns are not model inputs. Empty/unlabeled rows are listed explicitly.
+- A library of 12 cases is initially shortened to 10, model-reranked to the correct 3, and zero-score candidates are excluded. Initial-only memories receive no penalty for not being selected.
+- Reasoning-only helpful references receive a real native score increase from 1.0 to 1.1 without any crop. Three repeated judgments in one episode create only one persistent positive event.
+- Negative feedback immediately changes the next full-library selection, including candidates outside the original ten. Native scores stay unchanged until inference ends.
+- A later clear positive judgment can replace a prior tentative penalty; uncertain-only judgments do not create a feedback event. The final clear verdict is persisted once per memory/version/episode.
+- Read-only test memory can adapt its per-case selection through a transient score overlay. The next test case resets that overlay, and the frozen SQLite bytes remain unchanged.
+- Region planning receives only the reranked selected cases and their available historical originals. The actual crop uses the current patient's selected original, never a historical image or a previous crop. Actual regional sponsors remain reviewable even after visual reranking replaces them.
+- Earlier crop evidence remains in the cumulative ledger and can be cited after a later auxiliary view. Explicit retractions remove only named evidence while keeping other valid observations and revision history.
+- Low-confidence approval triggers an explained reasoning retry instead of an unexplained early stop. Missing clinical facts remain unresolved. Visual uncertainty still overrides accidental reviewer approval.
+- Every review assesses exactly the cases actually used for reasoning or executed region guidance; unselected and duplicated feedback is rejected. Current hidden labels do not enter inference or contribution evaluation. No fifth `memory_review` role is called.
 
-No real or paid model experiment was run, and no real-data accuracy or clinical treatment success is claimed. Test metrics measure agreement with reference labels, not clinical reliability.
+Retained tests also cover strict input allowlists, hidden-label separation, deterministic image-group splits, actual crop/mask pixels, global originals retained, duplicate/self exclusion, bounded rounds, repeated-view/no-new-evidence stops, source-grounded derivations and cross-role contract validation.
 
-The optional original stdio memory-storage endpoint remains covered by its retained compatibility test; the new train/test pipeline never starts it. Its former patient inquiry tools are removed. Historical storage table/record identities and memory revisions are retained without deleting user memory.
+Both real-data dry runs pass: **53 valid cases, 42 train / 11 test** at seed 42, for both input modes. These checks validate input/image binding and deterministic splits without a model call.
 
-The previous full Harness build/type-check and MCP HTTP timeout issues belong to the retained upstream framework, which the new Python entry points do not invoke. This change does not claim to repair that separate framework. The application checks are the Python business suite, two real-data dry runs, whitespace check and source-integrity check. The runtime configuration now identifies pipeline four-agent-unified-memory (version 4); use a fresh output directory when moving from the old pipeline.
+The source-integrity check verifies retained source hashes, dependency patches and entry references. Intentional business-code/document changes and the new data-flow documentation/image sources are included in the updated manifest. No retained upstream Harness/vendor/native runtime was modified.
+
+`git diff --check` passes. No real or paid model experiment was run; no accuracy improvement, calibration improvement, clinical correctness or treatment success is claimed. Existing lexical label-agreement metrics remain unchanged by this workflow update.
+
+## Entry points and diagrams
+
+- `python train.py --input-mode history --output runs/vision-v5`
+- `python test.py --input-mode history --output runs/vision-v5`
+- `python -m unittest discover -s integrations/oral-memory/tests -v`
+- `python integrations/oral-memory/check_core.py`
+- [Data flow and feedback](DATAFLOW.zh.md), including Mermaid diagrams, PNG, SVG and editable Graphviz source.

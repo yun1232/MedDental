@@ -1,0 +1,22 @@
+digraph Dataflow {
+  graph [rankdir=TB, bgcolor="#ffffff", pad="0.4", nodesep="0.75", ranksep="0.8", fontname="Noto Sans CJK SC", fontsize=24, labelloc=t, label="MedDental｜四智能体数据流", splines=polyline];
+  node [shape=box, style="rounded,filled", color="#cbd5e1", fillcolor="#f8fafc", fontname="Noto Sans CJK SC", fontsize=19, margin="0.25,0.18", penwidth=1.5];
+  edge [fontname="Noto Sans CJK SC", fontsize=15, color="#64748b", arrowsize=0.85, penwidth=1.6];
+  input [label="共同输入：全部当前原图＋固定患者文本\n每个角色均可用；当前隐藏标签不进入模型", fillcolor="#f1f5f9"];
+  visual [label="① 视觉智能体\n累计可见证据 · 显式修正 · 归纳总结", fillcolor="#e0f2fe", color="#0284c7"];
+  retrieval [label="② 检索智能体\n完整库初筛10例 → M×D重排 → 正分前3例", fillcolor="#ede9fe", color="#7c3aed"];
+  reasoning [label="③ 推理智能体\n病因 · 治疗 · 来源依据 · 不确定项 · 置信度", fillcolor="#dcfce7", color="#16a34a"];
+  review [label="④ 审查智能体\n核查一致性 · 评价实际病例贡献 · 决定路由", fillcolor="#ffedd5", color="#ea580c"];
+  crop [label="图像执行器（非智能体）\n仅裁剪／遮挡当前患者原图", fillcolor="#f8fafc"];
+  output [label="通过并满足接受条件 → 输出结果\n无法解决／达到停止条件 → 保留未解决项", fillcolor="#f1f5f9"];
+  input -> visual;
+  visual -> retrieval [label="累计视觉证据＋文本＋当前缺口"];
+  retrieval -> reasoning [label="最多3例：证据、标签、适用范围与推导"];
+  reasoning -> review [label="预测＋依据＋置信度\n审查同时接收累计视觉证据与采用病例"];
+  review -> output [label="通过／未解决"];
+  review -> reasoning [label="纯逻辑修正／解释低置信度", color="#ea580c", constraint=false];
+  review -> retrieval [label="重检／视觉复查请求\n本例记忆分D已更新", color="#7c3aed", constraint=false];
+  retrieval -> crop [label="仅视觉复查：对比选中历史图与当前图\n输出当前原图坐标＋对照依据", color="#0284c7"];
+  crop -> visual [label="全部原图＋新辅助图\n保留既往有效证据", color="#0284c7", constraint=false];
+  {rank=same; reasoning; crop;}
+}
