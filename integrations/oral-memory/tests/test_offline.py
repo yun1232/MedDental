@@ -20,7 +20,7 @@ from batch_data import public_case, read_cases, split_cases, treatment_metrics
 from offline_memory import OfflineMemory
 from offline_run import backup, main, read
 from vision_loop import run_episode
-from agents import retrieval_result, region_result, reasoning_result, visual_result, visual_review_result, audit_result
+from agents import retrieval_result, region_result, reasoning_result, visual_result, visual_review_result, guidance_regions, audit_result
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -73,6 +73,8 @@ class ScriptedClient:
             plan = {'type': action, 'image_index': 0, 'box': [] if action == 'none' else [250, 250, 750, 750],
                     'reason': '对比历史图，核查当前原图表面细节', 'memory_ids': ids[:1] if action != 'none' else []}
             if payload['task'] == 'visual':
+                available = payload.get('guidance_regions', [])
+                plan['source_region_index'] = available[0]['region_index'] if action != 'none' and available else None
                 return {'action': plan}
             return {'cases': [{'case_id': p['case_id'], 'score': 80, 'source_evidence': p['observations'][:1],
                               'similarities': ['有相近白色表征'], 'differences': ['病程未知'],
@@ -343,7 +345,8 @@ class OfflineTests(unittest.TestCase):
                 value = super().complete(stage, instruction, payload, images)
                 if stage == 'retrieval' and payload['task'] == 'visual' and payload['round'] > 1:
                     value['action'].update(type='crop', box=[250, 250, 750, 750],
-                                           memory_ids=[payload['candidates'][0]['case_id']])
+                                           memory_ids=[payload['candidates'][0]['case_id']],
+                                           source_region_index=payload['guidance_regions'][0]['region_index'])
                 if stage == 'review' and not payload.get('mode') and payload['round'] == 1:
                     value.update(decision='visual', conflicts=['全局与局部质地描述冲突'],
                                  requests=['核查原图中部白色区域质地'], reason='证据冲突')
@@ -609,6 +612,11 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(len(payload['candidates']), 1)
             cid = payload['candidates'][0]['case_id']
             self.assertEqual(view['memory_ids'], [cid])
+            source = view['guidance_region']
+            self.assertIn(source['region_index'], {r['region_index'] for r in payload['guidance_regions']})
+            stored = payload['candidates'][0]['regions'][source['region_index']]
+            self.assertEqual({k: source[k] for k in ('finding', 'image_id', 'box')}, stored)
+            self.assertEqual(set(payload['candidates'][0]), {'case_id', 'version', 'regions'})
             self.assertEqual({i['case_id'] for i in images if i['kind'] == 'historical_reference'}, {cid})
             self.assertIn(cid, selected)
             with Image.open(view['path']) as crop:
@@ -714,6 +722,38 @@ class OfflineTests(unittest.TestCase):
         row.update(case_id='unselected', observation_indices=[0])
         with self.assertRaises(ValueError):
             visual_review_result({'assessments': [row]}, regions)
+
+    def test_region_plan_must_cite_an_existing_located_memory_region(self):
+        candidate = {'case_id': 'source', 'regions': [
+            {'finding': '没有可靠定位', 'image_id': 'memory-image', 'box': []},
+            {'finding': '颈部白色区域', 'image_id': 'memory-image', 'box': [100, 200, 300, 400]}]}
+        value = {'action': {'type': 'crop', 'image_index': 0, 'box': [500, 300, 800, 700],
+                            'reason': '依据记忆颈部区域在当前图定位', 'memory_ids': ['source'],
+                            'source_region_index': 1}}
+        self.assertEqual(region_result(value, [candidate], 1)['source_region_index'], 1)
+        self.assertEqual([r['region_index'] for r in guidance_regions(candidate)], [1])
+        for wrong in (None, 0, 2, True, '1'):
+            with self.assertRaises(ValueError):
+                region_result({'action': {**value['action'], 'source_region_index': wrong}}, [candidate], 1)
+        missing = deepcopy(value)
+        del missing['action']['source_region_index']
+        with self.assertRaises(ValueError):
+            region_result(missing, [candidate], 1)
+
+    def test_case_without_stored_region_cannot_invent_a_guidance_region(self):
+        memory = self.seed_library(1)
+        original_retrieve = memory.retrieve
+        def without_regions(*args, **kwargs):
+            packets = original_retrieve(*args, **kwargs)
+            for packet in packets:
+                packet['regions'] = []
+            return packets
+        model = RegionClient()
+        with patch.object(memory, 'retrieve', side_effect=without_regions):
+            episode = run_episode(public_case(self.rows[0], 'history'), model, memory, self.path / 'missing-region')
+        self.assertEqual(episode['views'], [])
+        self.assertEqual(episode['visual_reviews'], [])
+        self.assertFalse(any(stage == 'retrieval' and p['task'] == 'visual' for stage, p, _ in model.calls))
 
     def test_low_confidence_approval_retries_with_explanation_instead_of_early_stop(self):
         class Low(ScriptedClient):

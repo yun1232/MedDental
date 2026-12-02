@@ -78,7 +78,7 @@ def prepare(args):
     save(path, split)
     implementation = fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                   for p in Path(__file__).parent.glob('*.py')})
-    config = {'version': 7, 'pipeline': 'four-agent-compact-visual', 'primary_image': 'first-in-file-order', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
+    config = {'version': 7, 'pipeline': 'four-agent-compact-visual', 'primary_image': 'first-in-file-order', 'visual_guidance': 'stored-observation-region', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
               'endpoint_hash': fingerprint(args.base_url), 'max_rounds': args.max_rounds,
               'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k, 'recall_k': args.recall_k,
               'implementation': implementation, 'experience_rounds': args.experience_rounds,

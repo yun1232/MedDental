@@ -4,7 +4,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 from batch_data import INPUT_FIELDS
 from agents import (VISUAL, VISUAL_SUMMARY, VISUAL_AUDIT, RETRIEVAL, REASON, AUDIT,
-                    observation_key, visual_review_result,
+                    observation_key, visual_review_result, guidance_regions,
                     visual_result, retrieval_result, region_result, reasoning_result, audit_result)
 
 
@@ -111,6 +111,15 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         regions, batch_views = [], []
         for packet in related:
             # One selected case owns exactly one plan. It never sees sibling branch outputs.
+            stored_regions = guidance_regions(packet)
+            if not stored_regions:
+                retrievals.append({'step': step, 'task': 'visual', 'questions': questions,
+                                   'candidate_ids': [packet['case_id']], 'selected_ids': [packet['case_id']],
+                                   'related_cases': [packet],
+                                   'action': {'type': 'none', 'image_index': 0, 'box': [],
+                                              'reason': '该病例记忆没有已定位的视觉区域，不能生成指导区域',
+                                              'memory_ids': [], 'source_region_index': None}})
+                continue
             images = list(originals)
             for index, prior in enumerate(packet_images.get(packet['case_id'], [])):
                 if Path(prior['path']).is_file():
@@ -119,10 +128,12 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
                         ImageOps.exif_transpose(source).convert('RGB').save(path, format='PNG')
                     images.append({'id': f'historical-{packet["case_id"]}-{index}',
                                    'kind': 'historical_reference', 'case_id': packet['case_id'],
-                                   'image_index': index, 'path': str(path)})
+                                   'image_index': index, 'memory_image_id': prior['image_id'], 'path': str(path)})
             action = region_result(client.complete('retrieval', RETRIEVAL,
                 {'task': 'visual', 'patient_text': case['text'], 'visual_analysis': previous,
-                 'questions': questions, 'candidates': [packet], 'round': step + 1}, images), [packet], 1)
+                 'questions': questions, 'candidates': [{'case_id': packet['case_id'],
+                                                        'version': packet['version'], 'regions': packet['regions']}],
+                 'guidance_regions': stored_regions, 'round': step + 1}, images), [packet], 1)
             if action['type'] != 'none' and action['memory_ids'] != [packet['case_id']]:
                 raise ValueError('Each region must be guided by exactly its selected case')
             retrievals.append({'step': step, 'task': 'visual', 'questions': questions,
@@ -136,6 +147,9 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
                 Path(view['path']).unlink()
                 continue
             seen.add(signature)
+            view['guidance_region'] = {'case_id': packet['case_id'], 'version': packet['version'],
+                                       'region_index': action['source_region_index'],
+                                       **packet['regions'][action['source_region_index']]}
             view['inference_step'] = step
             view['guidance_experiences'] = [{'id': e['id'], 'version': e['version']}
                                             for e in packet.get('experiences', [])]
@@ -143,7 +157,8 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
             batch_views.append(view)
             visual_view = {k: view[k] for k in ('id', 'kind', 'path', 'image_index', 'box', 'pixel_box')}
             analysis = inspect(step, questions, previous, visual_view)
-            regions.append({'case_id': packet['case_id'], 'view_id': view['id'], 'analysis': analysis})
+            regions.append({'case_id': packet['case_id'], 'view_id': view['id'],
+                            'guidance_region': view['guidance_region'], 'analysis': analysis})
         if not regions:
             return 'repeated_view' if related and any(x['task'] == 'visual' and x['action']['type'] != 'none'
                                                       for x in retrievals if x['step'] == step) else 'no_visual_region'

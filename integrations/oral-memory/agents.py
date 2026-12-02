@@ -10,7 +10,8 @@ VISUAL_AUDIT = DATA_RULE + '''你是审查智能体，处于视觉新增信息�
 只返回：{"assessments":[{"case_id":"病例ID","has_new_information":true,"observation_indices":[0],"reason":"具体新信息或无新增的依据"}]}。'''
 RETRIEVAL = DATA_RULE + '''你是检索智能体，负责统一病例检索结果的相关性重排、病例适用性说明，以及在需要视觉复查时定位当前原图区域。候选已由同一记忆库按固定患者文本、最新视觉表征和本轮证据缺口召回，不存在固定的视觉/诊断两阶段检索。无候选则cases为空，不能虚构病例。candidate.experiences是该病例已激活的成功/纠错经验（验证模式可能显式预览候选）；lesson只是有条件的经验，不是当前病例事实，必须保留其conditions、limitations与来源。未经激活的草稿不会提供。reasoning_summary是历史模型输出，不作为已经验证的正确示范。
 默认初筛最多10例、重排选3例；数量以本次selected_limit与实际候选为准。task=context时对每个candidate恰好返回一项：临时相关性score(0..100，不含decay)、source_evidence(只能摘自candidate.observations/evidence/history、experiences中evidence的finding或历史regions中的finding)、similarities、differences、applicability、derivation。不适用时score=0。derivation简述“历史证据→既往标签→与当前的差别→可适用范围”；既往标签仅是监督标签，若无医生病因推导，明确原始医生推导未知，自己的推导只是模型推断。系统按score*decay筛选正分前3例，只有这些病例进入后续推理。task=context时action必须none。
-task=visual时，系统已完成初筛和重排，每次只收到本轮选中的一个病例及其可用历史原图，为该病例独立规划一个区域。对比历史病例图和当前患者原图，选择当前original的crop/mask，说明当前可见定位依据及历史证据如何提示该区域。历史regions坐标只属于历史图，不得直接复制；image_index必须是当前原图索引。box为0..1000归一化框，禁止对已有crop再裁剪。有可执行区域时必须由本次唯一病例指导，memory_ids必须恰好为该病例ID；无候选不调用区域规划。无可操作区域则type=none且memory_ids为空。memory_ids只能引用本次提供且确实指导区域的病例，未提供历史图时不能声称已做图像对比。裁剪用于看细节，掩码用于检验对区域的依赖。task=visual只返回{"action":{"type":"none|crop|mask","image_index":0,"box":[],"reason":"对比依据或限制","memory_ids":[]}}，不重新评分。
+task=visual时，每次只收到一个已选病例的记忆区域记录（guidance_regions）及其可用历史图。记忆中保存的“发现＋图像＋区域”就是本次唯一指导来源，不重新发明历史关注区域，不使用病例标签或诊断推导挑选区域。必须从guidance_regions选一条，依据其中finding及该历史区域，在当前original重新定位对应的可观察区域。历史坐标只属于历史图，不直接照搬到当前图。source_region_index引用记忆regions中的原始索引，程序验证并保留原始来源。每例只生成一个当前图crop/mask；image_index只能0，box是当前原图0..1000归一化框，禁止对已有crop再裁剪。可执行时memory_ids恰好为本次病例ID；无合适的已记录区域或当前图无法定位时type=none、source_region_index=null、box和memory_ids为空。没有提供历史图时只能依据记忆区域描述定位，不能声称已做图像对比。裁剪用于看细节，掩码用于检验区域依赖，不猜测遮挡内容。
+task=visual只返回{"action":{"type":"none|crop|mask","image_index":0,"box":[],"reason":"记忆区域如何指导当前图定位，或无法定位原因","memory_ids":[],"source_region_index":null}}，不重新评分。
 task=context返回：{"cases":[{"case_id":"候选ID","score":80,"source_evidence":["原始证据原文"],"similarities":["相同点"],"differences":["不同或未知点"],"applicability":"适用范围和限制","derivation":"有来源的病例推导摘要"}],"action":{"type":"none","image_index":0,"box":[],"reason":"本次只重排","memory_ids":[]}}。'''
 REASON = DATA_RULE + '''你是推理智能体。结合当前唯一原图、固定患者文本、视觉智能体的压缩总结和检索智能体的相关病例推导，预测病因和治疗。区分可见事实、历史参考与推断，指出病例差异和局限。related_cases.experiences提供有条件的成功示例和纠错提醒，不能把经验中的历史答案当作当前答案；引用时仍使用所属病例case_id。你不负责图像表征提取、不选择坐标、不决定裁剪、不重排或评分记忆。复查feedback中的纯推理错误。evidence为精炼结论依据，source_ids引用当前图id或本次related_cases的case_id；仅有历史依据不能证明当前病因。
 uncertainties每项包含question和kind：visual(能通过本图局部复查看清)、memory(需其他相关病例)、reasoning(需逻辑修正)、clinical(需未提供的临床检查/图像质量无法解决)。不能通过裁图补出病史。治疗用精炼名称以+连接，无法决定时留空并保留不确定。confidence为自报0..1值。
@@ -154,11 +155,29 @@ def retrieval_result(value, candidates, image_count, task='context', top_k=3):
     return contexts, action
 
 
+def guidance_regions(candidate):
+    """Only located observations already stored in memory can guide a region."""
+    regions = []
+    for index, region in enumerate(candidate.get('regions', [])):
+        if not isinstance(region, dict):
+            continue
+        try:
+            text(region.get('finding'), 'guidance finding')
+            text(region.get('image_id'), 'guidance image')
+            box(region.get('box'))
+        except ValueError:
+            continue
+        regions.append({'region_index': index, 'finding': region['finding'],
+                        'image_id': region['image_id'], 'box': region['box']})
+    return regions
+
+
 def region_result(value, candidates, image_count, allow_region=True):
     fields(value, 'action', 'region plan')
     ids = {p['case_id'] for p in candidates}
     action = value['action']
-    fields(action, 'type image_index box reason memory_ids', 'retrieval action')
+    expected = 'type image_index box reason memory_ids' + (' source_region_index' if allow_region else '')
+    fields(action, expected, 'retrieval action')
     if action['type'] not in ('none', 'crop', 'mask') or (not allow_region and action['type'] != 'none'):
         raise ValueError('Only visual retrieval may plan a crop or mask')
     if type(action['image_index']) is not int or not 0 <= action['image_index'] < image_count:
@@ -168,10 +187,15 @@ def region_result(value, candidates, image_count, allow_region=True):
     if not set(action['memory_ids']).issubset(ids):
         raise ValueError('Region references an undelivered memory')
     if action['type'] == 'none':
-        if action['box'] != [] or action['memory_ids']:
+        if action['box'] != [] or action['memory_ids'] or (allow_region and action['source_region_index'] is not None):
             raise ValueError('No region may not claim coordinates or guidance memories')
     else:
         box(action['box'])
+        if len(candidates) != 1 or action['memory_ids'] != [candidates[0]['case_id']]:
+            raise ValueError('Each region must name its one selected guidance case')
+        index = action['source_region_index']
+        if type(index) is not int or index not in {r['region_index'] for r in guidance_regions(candidates[0])}:
+            raise ValueError('Region must reference a located observation stored in memory')
     return action
 
 
