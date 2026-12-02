@@ -1,4 +1,4 @@
-# 四智能体的经验迭代（配置 v6）
+# 四智能体的经验迭代（配置 v7，沿用v6经验机制）
 
 保留视觉、检索、推理、审查四个角色及原生统一病例库。模型参数冻结；新增经验条目与版本化事件存放在同一个 SQLite 文件中，不建立第二套记忆服务，不增加第五个常驻智能体。
 
@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    A["单病例四角色循环：不读取本例隐藏标签"] --> V["视觉累计台账：有效证据、来源、总结"]
+    A["单病例四角色循环：不读取本例隐藏标签"] --> V["压缩视觉总结：有效发现及来源"]
     V --> R["推理角色离线整理：成功经验或纠错经验"]
     R --> C["审查角色离线核验：依据、适用范围、记忆贡献"]
     C -->|"要求修改，最多重写一次"| R
@@ -26,7 +26,7 @@ flowchart TD
 
 | 角色 | 在线病例处理 | 离线经验迭代 |
 | --- | --- | --- |
-| 视觉 | 原图与最新辅助图分析、累计证据、显式撤回、归纳总结 | 复用本例结束时的有效证据台账，不另调用模型，不根据标签补造视觉事实 |
+| 视觉 | 单原图、逐病例两图识别、审查新增信息后压缩总结 | 复用本例结束时的压缩总结内的有效观察，不另调用模型，不根据标签补造视觉事实 |
 | 检索 | 完整库初筛10例、重排正分前3例、历史图与当前图对照、当前图ROI规划 | 原生检索模块执行经验去重、版本整理、来源过滤和已批准版本的索引暴露 |
 | 推理 | 病因、治疗、来源依据与不确定项 | 完整推理结束后，用来源证据、处理结果和训练参考标签，生成成功或纠错经验草稿 |
 | 审查 | 每轮检查推理，临时评价实际参考病例的贡献 | 核验经验是否有事实依据、是否过度概括；确认有证据引用的最终记忆反馈 |
@@ -51,7 +51,7 @@ flowchart TD
 
 - 成功候选：本例 `resolved`，病因类别集合及参考标签明确给出的分级/活动性一致，治疗组成项规范化匹配；且离线审查确认依据支持经验。
 - 纠错候选：预测错误、缺少分级、未解决等其他情况。保存错误/缺口环节及有条件的纠正方法，不能把未知信息编造成确定结论。
-- 草稿必须包含 lesson、conditions、limitations、evidence_ids、failure_stage。证据只能来自结束时仍有效的视觉证据ID，或实际提供的患者文本字段；已撤回证据不能用于支持新经验。
+- 草稿必须包含 lesson、conditions、limitations、evidence_ids、failure_stage。证据只能来自结束时仍有效的视觉证据ID，或实际提供的患者文本字段；已被新总结移除的证据不能用于支持新经验。
 - 经验是精炼证据说明与处理方法，不保存或要求隐含思维链。参考标签不等于图像定位或病因推导金标准。
 
 `learning_experiences` 追加逻辑经验的内容修订；`learning_events` 追加来源审查、独立验证和状态变化，不删除旧经验。逻辑ID由数据集、来源病例、success/correction类型确定；相同内容和来源关系去重，变化时追加版本。
@@ -83,13 +83,13 @@ D仍是每个病例记忆唯一的原生长期权重，已激活的成功/纠错
 
 ## 运行
 
-使用新输出目录，v5输出不能与v6混用：
+使用新输出目录，v7输出不能与旧版本混用：
 
 ```sh
-python train.py --input-mode history --output runs/experience-v6
-python test.py --input-mode history --output runs/experience-v6
-python train.py --input-mode clinical --output runs/experience-v6
-python test.py --input-mode clinical --output runs/experience-v6
+python train.py --input-mode history --output runs/visual-v7
+python test.py --input-mode history --output runs/visual-v7
+python train.py --input-mode clinical --output runs/visual-v7
+python test.py --input-mode clinical --output runs/visual-v7
 ```
 
 参数：`--experience-rounds 2 --validation-ratio 0.2 --min-gain-cases 1 --recall-k 10 --top-k 3`。`--validation-ratio 0` 可跳过经验激活，仅积累候选和原始病例；`--limit` 限制每轮参与来源病例，结果标记部分运行。新增离线调用、重访与两组验证会增加API调用量；`--dry-run`不调用模型。
@@ -111,3 +111,6 @@ ORAL_EXPERIENCE_API_KEY=your-key
 参考版本：[RuiyiYang01/mage-alg@27ae03f](https://github.com/RuiyiYang01/mage-alg/tree/27ae03f03b10b29a35600df5c0d52431e020518a)：`evolution_loop_v2.py::_update_search_agent/_evolve_failure_memories`（成功/失败收集）、`discovery.py::write_failure_memories`（有条件纠错）、`evokg.py::add_success_memory/add_failure_memory`（去重与保留历史）、`evolution_loop_v2.py::_validate_principles`（验证后使用）。本项目为独立实现，没有复制其源代码。
 
 保留四角色、原生病例库与统一10→3，不引入六角色系统、知识图谱后端、动态代码生成或模型参数训练。对MAGE的机制做了来源证据检查、传递来源排除和独立训练验证的适配，不把其宽松类型回退或答案正确等同证据正确的做法直接迁移过来。
+
+
+v7视觉贡献评分先由审查角色依据实际区域新增信息确定；后续离线经验审查可确认其他诊断贡献，但不以标签覆盖视觉贡献分。视觉记忆仅保存发现与原图区域；episode中的过程记录继续用于离线经验整理。详细顺序以[四角色数据流](DATAFLOW.zh.md)为准。

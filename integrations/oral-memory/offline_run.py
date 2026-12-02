@@ -78,7 +78,7 @@ def prepare(args):
     save(path, split)
     implementation = fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                   for p in Path(__file__).parent.glob('*.py')})
-    config = {'version': 6, 'pipeline': 'four-agent-verified-experience', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
+    config = {'version': 7, 'pipeline': 'four-agent-compact-visual', 'primary_image': 'first-in-file-order', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
               'endpoint_hash': fingerprint(args.base_url), 'max_rounds': args.max_rounds,
               'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k, 'recall_k': args.recall_k,
               'implementation': implementation, 'experience_rounds': args.experience_rounds,
@@ -366,7 +366,7 @@ def main(phase, argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.experience_rounds <= 10 or not 0 <= args.validation_ratio < 1 or args.min_gain_cases < 1:
         parser.error('Invalid experience round, validation ratio or minimum gain')
-    if not 1 <= args.max_rounds <= 12 or not 0 < args.confidence_threshold <= 1 or not 1 <= args.top_k <= args.recall_k <= 20 or args.timeout <= 0 or (args.limit is not None and args.limit < 1):
+    if not 1 <= args.max_rounds <= 12 or not 0 < args.confidence_threshold <= 1 or not (1 <= args.top_k <= min(3, args.recall_k) and args.recall_k <= 20) or args.timeout <= 0 or (args.limit is not None and args.limit < 1):
         parser.error('Invalid round, confidence, top-k, timeout or limit setting')
     args.output, args.workbook, args.images = args.output.resolve(), args.workbook.resolve(), args.images.resolve()
     try:

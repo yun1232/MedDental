@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from PIL import Image, ImageOps
 
 from case_library import CaseLibrary, library_identity
 from extensions import reference
@@ -111,11 +112,9 @@ class OfflineMemory:
                             'source_ref': value['source_ref'],
                             'reference_rationale': value.get('reference_rationale'),
                             'observation_source': value.get('observation_source', 'unknown'),
-                            'initial_visual': value.get('initial_visual'), 'final_visual': value.get('final_visual'),
                             'reasoning_summary': value.get('reasoning_summary'),
                             'outcome': value.get('outcome', '未知'),
                             'inference_status': value.get('inference_status', 'unknown'),
-                            'visual_summary': value.get('visual_summary'),
                             'retrieval_score': candidate['retrieval_score'],
                             'matching_score': candidate['matching_score'],
                             'decay': candidate['lesion']['stats']['decay_score'], '_images': value['images']})
@@ -140,31 +139,45 @@ class OfflineMemory:
             raise ValueError('This training case has already been committed')
         version = json.loads(old['payload'])['version'] + 1 if old else 1
         images = []
-        for image in case['images']:
+        for image in case['images'][:1]:
             images.append({'image_id': 'memory-' + image['sha256'][:24], 'path': image['path'],
                            'sha256': image['sha256']})
-        judgments = {p['input_view']: p['result'] for p in episode['visual_passes'] if p['input_view']}
-        regions = [{**view, 'image_id': images[view['image_index']]['image_id'],
-                    'visual_judgment': judgments[view['id']]} for view in episode['views']]
-        # Only visible text + model visual observations become retrieval descriptors.
-        phenotype = [v for k, v in case['text'].items() if k != '既往史']
-        phenotype.extend(episode['final']['observations'])
+        # Visual memory stores only the finding and its original-image region.
+        # Pixel crop coordinates are projected back to the EXIF-normalized primary original.
+        views = {v['id']: v for v in episode['views']}
+        regions = []
+        with Image.open(case['images'][0]['path']) as source:
+            width, height = ImageOps.exif_transpose(source).size
+        for observation in episode['final']['visual_evidence']:
+            region_box = list(observation['box'])
+            if observation['image_id'] != 'original-0':
+                view = views[observation['image_id']]
+                if view['kind'] == 'crop':
+                    x1, y1, x2, y2 = view['pixel_box']
+                    local = region_box or [0, 0, 1000, 1000]
+                    region_box = [round(1000 * (x1 + local[0] * (x2-x1)/1000) / width, 6),
+                                  round(1000 * (y1 + local[1] * (y2-y1)/1000) / height, 6),
+                                  round(1000 * (x1 + local[2] * (x2-x1)/1000) / width, 6),
+                                  round(1000 * (y1 + local[3] * (y2-y1)/1000) / height, 6)]
+            region = {'finding': observation['finding'], 'image_id': images[0]['image_id'], 'box': region_box}
+            if region not in regions:
+                regions.append(region)
+        # Visual descriptors derive only from the retained observations.
+        phenotype = [r['finding'] for r in regions]
         if not phenotype:
             phenotype = ['未取得可靠视觉表征']
         value = {'case_id': case_id, 'version': version, 'domain': self.domain,
                  'source_case_id': case['id'], 'original_hashes': [i['sha256'] for i in case['images']],
                  'phenotype': list(dict.fromkeys(phenotype)), 'context': [case['text'].get('既往史', '未记录')],
                  'evidence': episode['final']['observations'], 'labels': case['labels'],
-                 'initial_visual': episode['baseline'], 'final_visual': episode['visual_passes'][-1]['result'],
                  'inference_status': episode['status'],
-                 'visual_summary': episode['final']['visual_summary'],
                  'reference_rationale': None,
                  'reasoning_summary': {'source': 'model_inference', 'etiology': episode['final']['etiology'],
                                        'treatment': episode['final']['treatment'],
                                        'evidence': episode['final']['evidence'],
                                        'limitations': episode['final']['limitations']},
                  'experience': '病因标签：' + case['labels']['病因'] + '；治疗标签：' + case['labels']['治疗方案'],
-                 'pitfalls': episode['final']['uncertainties'], 'outcome': '仅有参考标注，真实疗效未知',
+                 'pitfalls': [], 'outcome': '仅有参考标注，真实疗效未知',
                  'source_ref': 'dataset:' + dataset_hash + ':case:' + case['id'],
                  'images': images, 'regions': regions, 'review_status': 'dataset_supervised',
                  'supervision': 'offline_labels', 'observation_source': 'model',

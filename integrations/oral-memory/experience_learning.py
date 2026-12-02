@@ -99,8 +99,7 @@ def harvest(visible, labels, episode, memory, client, directory, dataset_hash, i
                'completed_prediction': episode['final'], 'source_status': episode['status'],
                'reference_labels': labels, 'actual_reference_cases': list(packets.values()),
                'actual_memory_ids': sorted(actual), 'region_history': episode['views']}
-    images = [{'id': 'original-' + str(n), 'kind': 'original', 'path': str(Path(directory) / f'original-{n}.png')}
-              for n in range(len(visible['images']))]
+    images = [{'id': 'original-0', 'kind': 'original', 'path': str(Path(directory) / 'original-0.png')}]
     images += [{k: v for k, v in view.items() if k != 'memory_ids'} for view in episode['views']]
     attempts, refs = [], []
     final_review = None
@@ -123,7 +122,13 @@ def harvest(visible, labels, episode, memory, client, directory, dataset_hash, i
         if review['decision'] != 'revise':
             break
         payload = {**payload, 'previous_draft': draft, 'revision_request': review['reason']}
-    feedback = memory.confirm_feedback(episode['episode_id'], final_review['feedback'])
+    # Visual novelty was judged against the previous summary and the actual regions.
+    # A later label-informed experience audit must not replace that observation-based score.
+    visual_ids = {r['case_id'] for batch in episode.get('visual_reviews', [])
+                  for r in batch['review']['assessments']}
+    confirmed = [r for r in final_review['feedback'] if r['case_id'] not in visual_ids]
+    confirmed += [r for r in memory.assessments.values() if r['case_id'] in visual_ids]
+    feedback = memory.confirm_feedback(episode['episode_id'], confirmed)
     return {'status': final_review['decision'], 'kind': kind, 'refs': refs, 'attempts': attempts, 'feedback': feedback}
 
 

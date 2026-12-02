@@ -43,3 +43,12 @@ python integrations/oral-memory/check_core.py
 ```
 
 For actual execution remove `--dry-run`, configure the model API, and use the same v6 output and parameters for `test.py`. Training adds source-only offline calls, paired validation and bounded failure revisits; test remains read-only and uses only activated experiences.
+
+
+## 2026-12-02：配置v7视觉流程
+
+- 71项unittest通过，包含逐病例3区域/两图提取、同一旧总结的独立分支、审查后总结再推理、部分新增/无新增/无法确认分别计分、视觉分不被离线标签审查覆盖、原图坐标视觉记忆、单原图与同病例图片排除，以及只读快照。
+- 本地模拟多模态HTTP接口的train.py/test.py测试通过，涵盖实际消息与图像编码、训练提交和恢复；不代表真实VLM质量。
+- 实际53例数据的history与clinical两个train.py --dry-run通过，42训练/11测试，其中34来源/8经验验证；未发起真实模型调用。
+- 保留上游源文件完整性检查通过；仅更新本次有意修改文件的完整性哈希。
+- 视觉输出仅observations/evidence/uncertainties；视觉记忆仅finding/image_id/box。配置v7须使用新的输出目录。
