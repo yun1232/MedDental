@@ -1,8 +1,8 @@
 # MedDental
 
-使用图片与固定患者文本预测牙釉质白斑的病因和治疗方案，保留视觉、检索、推理、审查四个角色。配置v7只使用按文件名排序的第一张原图，其他同病例图继续成组划分和排除自检索。视觉只输出“发现及图像/区域、视觉依据、不确定点”。统一检索初筛10例，按相关性乘原生记忆分选正分前3例；每例独立指导一个区域，分别以“原图＋一个区域＋上一轮总结”识别，完成3次后审查是否有新信息并逐例评分，再由视觉角色生成压缩总结交给推理。下一轮只传最新总结，不累计旧台账。
+使用图片与固定患者文本预测牙釉质白斑的病因和治疗方案，保留视觉、检索、推理、审查四个角色。配置v8只使用按文件名排序的第一张原图，其他同病例图继续成组划分和排除自检索。视觉只输出“发现及图像/区域、视觉依据、不确定点”。统一检索初筛10例，按相关性乘原生记忆分选正分前3例；每例独立指导一个区域，分别以“原图＋一个区域＋上一轮总结”识别，完成3次后审查是否有新信息并逐例评分，再由视觉角色生成压缩总结交给推理。下一轮只传最新总结，不累计旧台账。
 
-视觉记忆只存发现和原图区域坐标；视觉贡献分不被后续诊断/标签审查覆盖。其他诊断贡献评价、训练来源经验生成、独立验证后激活与失败病例有界重访仍保留。训练只积累记忆，不更新模型权重；测试使用只读训练快照。
+推理输入仅为原图、患者信息、视觉总结、检索角色总结的参考病例成功/失败推理经验（保留适用条件和局限），并保留上一轮结构化推理结果及审查修改意见供修正；不传历史病例视觉记录、裁剪图或轮次信息。缺少经验时对应列表为空。视觉记忆只存发现和原图区域坐标；视觉贡献分不被后续诊断/标签审查覆盖。其他诊断贡献评价、训练来源经验生成、独立验证后激活与失败病例有界重访仍保留。训练只积累记忆，不更新模型权重；测试使用只读训练快照。
 
 | 模式 | 输入文本 | 始终作为标签 |
 | --- | --- | --- |
@@ -14,15 +14,15 @@
 ```sh
 python -m pip install -r integrations/oral-memory/requirements.txt
 # 复制 .env.oral.example 为 .env.oral，设置模型接口。
-python train.py --input-mode history --output runs/visual-v7
-python test.py --input-mode history --output runs/visual-v7
-python train.py --input-mode clinical --output runs/visual-v7
-python test.py --input-mode clinical --output runs/visual-v7
+python train.py --input-mode history --output runs/compact-v8
+python test.py --input-mode history --output runs/compact-v8
+python train.py --input-mode clinical --output runs/compact-v8
+python test.py --input-mode clinical --output runs/compact-v8
 ```
 
 两个入口直接调用模型 API、memory 和图片处理函数，不启动前端、业务后端、患者/医生客户端或 Node/SDK 子进程。旧患者模拟、问询循环和医疗页面已移除。
 
-经验生成、验证与迭代见 [经验机制与运行参数](integrations/oral-memory/EXPERIENCE.zh.md)。当前默认34例来源、8例训练内验证、11例最终测试；使用新输出目录 `--output runs/visual-v7`。
+经验生成、验证与迭代见 [经验机制与运行参数](integrations/oral-memory/EXPERIENCE.zh.md)。当前默认34例来源、8例训练内验证、11例最终测试；使用新输出目录 `--output runs/compact-v8`。
 
 四角色的数据流见 [流程图与数据契约](integrations/oral-memory/DATAFLOW.zh.md)。
 

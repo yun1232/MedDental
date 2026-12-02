@@ -1,4 +1,4 @@
-# 四智能体的经验迭代（配置 v7，沿用v6经验机制）
+# 四智能体的经验迭代（配置 v8，沿用v6经验机制）
 
 保留视觉、检索、推理、审查四个角色及原生统一病例库。模型参数冻结；新增经验条目与版本化事件存放在同一个 SQLite 文件中，不建立第二套记忆服务，不增加第五个常驻智能体。
 
@@ -28,7 +28,7 @@ flowchart TD
 | --- | --- | --- |
 | 视觉 | 单原图、逐病例两图识别、审查新增信息后压缩总结 | 复用本例结束时的压缩总结内的有效观察，不另调用模型，不根据标签补造视觉事实 |
 | 检索 | 完整库初筛10例、重排正分前3例、历史图与当前图对照、当前图ROI规划 | 原生检索模块执行经验去重、版本整理、来源过滤和已批准版本的索引暴露 |
-| 推理 | 病因、治疗、来源依据与不确定项 | 完整推理结束后，用来源证据、处理结果和训练参考标签，生成成功或纠错经验草稿 |
+| 推理 | 仅基于原图、患者信息、视觉总结和检索总结的经验输出病因、治疗、依据与不确定项 | 完整推理结束后，用来源证据、处理结果和训练参考标签，生成成功或纠错经验草稿 |
 | 审查 | 每轮检查推理，临时评价实际参考病例的贡献 | 核验经验是否有事实依据、是否过度概括；确认有证据引用的最终记忆反馈 |
 
 推理与审查通过 `mode=experience_write/experience_audit` 复用原有角色，使用独立提示词和 JSON 契约。标签只允许进入训练来源病例完成后的这两个离线调用；在线推理、经验验证和测试的所有调用均不接收本例标签。
@@ -83,13 +83,13 @@ D仍是每个病例记忆唯一的原生长期权重，已激活的成功/纠错
 
 ## 运行
 
-使用新输出目录，v7输出不能与旧版本混用：
+使用新输出目录，v8输出不能与旧版本混用：
 
 ```sh
-python train.py --input-mode history --output runs/visual-v7
-python test.py --input-mode history --output runs/visual-v7
-python train.py --input-mode clinical --output runs/visual-v7
-python test.py --input-mode clinical --output runs/visual-v7
+python train.py --input-mode history --output runs/compact-v8
+python test.py --input-mode history --output runs/compact-v8
+python train.py --input-mode clinical --output runs/compact-v8
+python test.py --input-mode clinical --output runs/compact-v8
 ```
 
 参数：`--experience-rounds 2 --validation-ratio 0.2 --min-gain-cases 1 --recall-k 10 --top-k 3`。`--validation-ratio 0` 可跳过经验激活，仅积累候选和原始病例；`--limit` 限制每轮参与来源病例，结果标记部分运行。新增离线调用、重访与两组验证会增加API调用量；`--dry-run`不调用模型。
@@ -114,3 +114,5 @@ ORAL_EXPERIENCE_API_KEY=your-key
 
 
 v7视觉贡献评分先由审查角色依据实际区域新增信息确定；后续离线经验审查可确认其他诊断贡献，但不以标签覆盖视觉贡献分。视觉记忆仅保存发现与原图区域；episode中的过程记录继续用于离线经验整理。详细顺序以[四角色数据流](DATAFLOW.zh.md)为准。
+
+v8推理经验只通过检索角色的成功/失败总结传入在线推理；当前推理不读取历史病例视觉记录或轮次；保留上一轮结构化推理结果及审查修改意见供修正，首次为空，不累计历史对话。总结引用真实可用经验ID，并由程序保留源条件及局限。

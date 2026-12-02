@@ -13,9 +13,12 @@ RETRIEVAL = DATA_RULE + '''你是检索智能体，负责统一病例检索结�
 task=visual时，每次只收到一个已选病例的记忆区域记录（guidance_regions）及其可用历史图。记忆中保存的“发现＋图像＋区域”就是本次唯一指导来源，不重新发明历史关注区域，不使用病例标签或诊断推导挑选区域。必须从guidance_regions选一条，依据其中finding及该历史区域，在当前original重新定位对应的可观察区域。历史坐标只属于历史图，不直接照搬到当前图。source_region_index引用记忆regions中的原始索引，程序验证并保留原始来源。每例只生成一个当前图crop/mask；image_index只能0，box是当前原图0..1000归一化框，禁止对已有crop再裁剪。可执行时memory_ids恰好为本次病例ID；无合适的已记录区域或当前图无法定位时type=none、source_region_index=null、box和memory_ids为空。没有提供历史图时只能依据记忆区域描述定位，不能声称已做图像对比。裁剪用于看细节，掩码用于检验区域依赖，不猜测遮挡内容。
 task=visual只返回{"action":{"type":"none|crop|mask","image_index":0,"box":[],"reason":"记忆区域如何指导当前图定位，或无法定位原因","memory_ids":[],"source_region_index":null}}，不重新评分。
 task=context返回：{"cases":[{"case_id":"候选ID","score":80,"source_evidence":["原始证据原文"],"similarities":["相同点"],"differences":["不同或未知点"],"applicability":"适用范围和限制","derivation":"有来源的病例推导摘要"}],"action":{"type":"none","image_index":0,"box":[],"reason":"本次只重排","memory_ids":[]}}。'''
-REASON = DATA_RULE + '''你是推理智能体。结合当前唯一原图、固定患者文本、视觉智能体的压缩总结和检索智能体的相关病例推导，预测病因和治疗。区分可见事实、历史参考与推断，指出病例差异和局限。related_cases.experiences提供有条件的成功示例和纠错提醒，不能把经验中的历史答案当作当前答案；引用时仍使用所属病例case_id。你不负责图像表征提取、不选择坐标、不决定裁剪、不重排或评分记忆。复查feedback中的纯推理错误。evidence为精炼结论依据，source_ids引用当前图id或本次related_cases的case_id；仅有历史依据不能证明当前病因。
-uncertainties每项包含question和kind：visual(能通过本图局部复查看清)、memory(需其他相关病例)、reasoning(需逻辑修正)、clinical(需未提供的临床检查/图像质量无法解决)。不能通过裁图补出病史。治疗用精炼名称以+连接，无法决定时留空并保留不确定。confidence为自报0..1值。
-返回：{"etiology":"病因预测","treatment":"治疗预测","evidence":[{"statement":"依据摘要","source_ids":["original-0"]}],"limitations":["局限"],"uncertainties":[{"question":"未解决项","kind":"visual|memory|reasoning|clinical"}],"confidence":0.5}。'''
+EXPERIENCE_SUMMARY = DATA_RULE + '''你是检索智能体，处于已选病例的推理经验总结模式。每例只提供可用的成功/失败纠错经验，不提供历史图像发现、区域或历史标签。结合当前患者文本和视觉总结，将每条原有经验压缩为有条件的推理方法：成功经验说明有效推理方式；失败/纠错经验说明错误、避免方式与纠正方法。保留适用条件与局限，不把经验中的历史答案当作当前答案，不虚构经验。success放success_experiences，correction放failure_experiences。每条输入经验恰好总结一次，experience_id必须来自所属病例；没有对应经验就返回空列表。summary最多600字。条件与局限由程序从源经验复制，无需输出。
+只返回：{"cases":[{"case_id":"已选病例ID","success_experiences":[{"experience_id":"原经验ID","summary":"成功推理经验总结"}],"failure_experiences":[{"experience_id":"原经验ID","summary":"失败与纠错推理经验总结"}]}]}。'''
+REASON = DATA_RULE + '''你是推理智能体。输入为当前原图、固定患者信息、最新视觉总结、检索智能体整理的参考病例成功/失败推理经验总结，以及上一轮结构化推理结果和审查修改意见（首次为空）。结合这些信息判断当前病因和治疗，给出有来源的简短依据、局限和不确定点。根据previous_reasoning中的结论、依据和不确定点，以及review_feedback中的冲突与修改要求重新审视判断；结合本次最新输入保留可靠依据、修正错误。上一轮结果不是新的事实，也不保证正确；本轮evidence只能引用当前可用来源，不能继续引用本轮已缺失的参考病例。不接收历史病例的视觉发现/区域/原始标签、裁剪图或轮次信息。reference_experiences中的success_experiences是有条件的成功方法，failure_experiences是失败/纠错提醒，必须遵守其conditions和limitations；它们不是当前病例事实，不能照搬历史答案。没有经验时列表为空，不引用空经验病例。引用经验使用所属case_id，引用当前视觉事实使用原图或visual_analysis中的图像ID。你不选择区域、不重排或评分病例。
+uncertainties每项包含question和kind：visual（当前图局部复查）、memory（需要其他推理经验）、reasoning（推理依据待完善）、clinical（现有输入不能解决的检查/病史缺口）。不能通过裁图补出病史。治疗用精炼名称以+连接，无法决定可留空。confidence是自报0..1值。
+只返回：{"etiology":"病因预测","treatment":"治疗预测","evidence":[{"statement":"简短判断依据","source_ids":["original-0"]}],"limitations":["局限"],"uncertainties":[{"question":"未解决项","kind":"visual|memory|reasoning|clinical"}],"confidence":0.5}。'''
+
 AUDIT = DATA_RULE + '''你是每轮审查智能体，兼评估实际参与辅助推理的记忆价值。直接核对当前全局/辅助图、累计视觉证据、历史病例适用性和推理结果，不读取当前真实病因/治疗标签。检查错误迁移历史标签、证据不足、治疗越界和逻辑错误。
 decision=approve仅在证据一致、无未解决项、两项预测非空且reasoning.confidence达到confidence_threshold时。低置信度必须在reason中说明原因并选择对应路由，不能凭空提高置信度。visual表示能通过当前图局部复查解决的视觉缺口；retrieve表示病例不适用或不足；reasoning表示纯逻辑或置信度依据需修正；unresolved表示缺少临床信息等现有输入无法解决的问题。视觉冲突优先visual，说明线索，不代替检索智能体选坐标。
 memory_assessments仅对assessment_case_ids中每例恰好一项；已有visual_contributions的病例已按视觉新增信息评价，不得再次评分。对其余病例，仅评价实际辅助推理过程：helpful表示提供适用证据、推导或已验证区域信息；not_helpful表示明确无帮助、误导或被排除；uncertain表示贡献尚不能判断。不得仅因最终结论看似正确给所有病例加分，不因未被初筛选中而扣分，不根据未提供的当前标签评价。visual_contributions保留此前已执行区域的新增信息审查结论，仅作为核查依据。其他病例不得评价。掩码变化本身不证明帮助。
@@ -153,6 +156,44 @@ def retrieval_result(value, candidates, image_count, task='context', top_k=3):
     contexts = [p for p in contexts if p['weighted_score'] > 0][:top_k]
     action = region_result({'action': value['action']}, [], image_count, allow_region=False)
     return contexts, action
+
+
+def experience_summary_result(value, candidates):
+    fields(value, 'cases', 'experience summary')
+    by_case = {p['case_id']: p for p in candidates}
+    if not isinstance(value['cases'], list) or len(value['cases']) != len(by_case):
+        raise ValueError('Experience summary must cover exactly selected cases')
+    seen, result = set(), {}
+    for row in value['cases']:
+        fields(row, 'case_id success_experiences failure_experiences', 'case experience summary')
+        cid = row['case_id']
+        if not isinstance(cid, str) or cid not in by_case or cid in seen:
+            raise ValueError('Experience summary names an absent or repeated case')
+        seen.add(cid)
+        sources = {e['id']: e for e in by_case[cid]['experiences']}
+        used, packet = set(), {'case_id': cid}
+        for bucket, kind in [('success_experiences', 'success'), ('failure_experiences', 'correction')]:
+            entries = row[bucket]
+            if not isinstance(entries, list) or len(entries) > len(sources):
+                raise ValueError('Invalid summarized experience list')
+            packet[bucket] = []
+            for entry in entries:
+                fields(entry, 'experience_id summary', 'experience summary item')
+                eid = entry['experience_id']
+                if not isinstance(eid, str) or eid not in sources or eid in used or sources[eid]['kind'] != kind:
+                    raise ValueError('Experience summary fabricates, duplicates or misclassifies a source')
+                text(entry['summary'], 'experience summary')
+                if len(entry['summary']) > 600:
+                    raise ValueError('Experience summary exceeds compact context limit')
+                used.add(eid)
+                source = sources[eid]
+                packet[bucket].append({**entry, 'version': source['version'],
+                                       'conditions': list(source['conditions']),
+                                       'limitations': list(source['limitations'])})
+        if used != set(sources):
+            raise ValueError('Experience summary omitted an available source')
+        result[cid] = packet
+    return [result[p['case_id']] for p in candidates]
 
 
 def guidance_regions(candidate):

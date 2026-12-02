@@ -20,7 +20,7 @@ from batch_data import public_case, read_cases, split_cases, treatment_metrics
 from offline_memory import OfflineMemory
 from offline_run import backup, main, read
 from vision_loop import run_episode
-from agents import retrieval_result, region_result, reasoning_result, visual_result, visual_review_result, guidance_regions, audit_result
+from agents import retrieval_result, region_result, reasoning_result, visual_result, visual_review_result, guidance_regions, experience_summary_result, audit_result
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -42,7 +42,8 @@ class ScriptedClient:
                     'feedback': [{'case_id': cid, 'verdict': 'not_helpful', 'reason': '未提供适用证据',
                                   'evidence_ids': [payload['evidence_catalog'][0]['id']]}
                                  for cid in payload['actual_memory_ids']]}
-        count = payload.get('round', 1) - 1
+        count = (sum(stage_ == 'reasoning' and not p_.get('mode') for stage_, p_, _ in self.calls) - 1
+                 if stage == 'reasoning' else payload.get('round', 1) - 1)
         kind = self.actions[min(count, len(self.actions) - 1)]
         if payload.get('mode') == 'visual_contribution':
             prior = {o['finding'] for o in payload['previous_summary']['observations']}
@@ -65,6 +66,13 @@ class ScriptedClient:
             return {'observations': [{'image_id': 'original-0', 'finding': '乳白色区域', 'box': []},
                                       {'image_id': image_id, 'finding': detail, 'box': [0, 0, 1000, 1000]}],
                     'evidence': ['图片中可见白色区域'], 'uncertainties': []}
+        if stage == 'retrieval' and payload.get('task') == 'experience_summary':
+            return {'cases': [{'case_id': p['case_id'],
+                               'success_experiences': [{'experience_id': e['id'], 'summary': e['lesson']}
+                                                       for e in p['experiences'] if e['kind'] == 'success'],
+                               'failure_experiences': [{'experience_id': e['id'], 'summary': e['lesson']}
+                                                       for e in p['experiences'] if e['kind'] == 'correction']}
+                              for p in payload['candidates']]}
         if stage == 'retrieval':
             ids = [m['case_id'] for m in payload['candidates']]
             action = self.actions[min(count, len(self.actions) - 1)] if payload['task'] == 'visual' else 'none'
@@ -107,7 +115,7 @@ class RegionClient(ScriptedClient):
     def complete(self, stage, instruction, payload, images):
         value = super().complete(stage, instruction, payload, images)
         if stage == 'reasoning' and payload.get('mode') != 'experience_write':
-            done = payload['round'] >= self.stop_round
+            done = sum(stage_ == 'reasoning' and not p_.get('mode') for stage_, p_, _ in self.calls) >= self.stop_round
             value['uncertainties'] = [] if done else [{'question': '核查局部细节', 'kind': 'visual'}]
             value['confidence'] = .9 if done else .5
         return value
@@ -242,6 +250,7 @@ class OfflineTests(unittest.TestCase):
         episode = run_episode(first, ScriptedClient(('finish',)), memory, self.path / 'first')
         self.assertEqual(memory.library.db.execute('SELECT COUNT(*) FROM cases').fetchone()[0], 0)
         memory.remember({**first, 'labels': self.rows[0]['labels']}, episode, 'dataset')
+        self.activate_experience(memory, first['id'], [i['sha256'] for i in first['images']])
         stored = memory.library.records('lesion')[0]
         self.assertEqual(stored['source'], 'model')
         self.assertEqual(stored['review_status'], 'unreviewed')
@@ -337,6 +346,8 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual([c[0] for c in model.calls], ['visual', 'retrieval', 'reasoning', 'review', 'reasoning', 'review'])
         second_reason = [c for c in model.calls if c[0] == 'reasoning'][1][1]
         self.assertEqual(second_reason['review_feedback']['decision'], 'reasoning')
+        self.assertEqual(second_reason['previous_reasoning'], episode['steps'][0]['result'])
+        self.assertEqual(set(second_reason['review_feedback']), {'decision', 'conflicts', 'requests', 'reason'})
         self.assertEqual(len(episode['visual_passes']), 1)
 
     def test_review_conflict_requests_retrieval_and_actual_region_even_if_reasoner_is_certain(self):
@@ -398,6 +409,7 @@ class OfflineTests(unittest.TestCase):
         first['text']['既往史'] = '未记录'
         episode = run_episode(first, ScriptedClient(('finish',)), memory, self.path / 'unified-seed')
         memory.remember({**first, 'labels': self.rows[0]['labels']}, episode, 'dataset')
+        self.activate_experience(memory, first['id'], [i['sha256'] for i in first['images']])
         following = public_case(self.rows[1], 'history')
         following['text']['既往史'] = '未记录'
         model = ScriptedClient(('finish',))
@@ -450,7 +462,7 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit_result({'decision': 'approve', 'conflicts': ['有冲突'], 'requests': [], 'reason': '不应批准'})
 
-    def seed_library(self, count):
+    def seed_library(self, count, reasoning_experiences=False):
         memory = self.empty_memory()
         first = public_case(self.rows[0], 'history')
         episode = run_episode(first, ScriptedClient(('finish',)), memory, self.path / 'seed-template')
@@ -461,10 +473,25 @@ class OfflineTests(unittest.TestCase):
                     'images': [{'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}],
                     'labels': self.rows[0]['labels']}
             memory.remember(case, episode, 'dataset')
+            if reasoning_experiences:
+                self.activate_experience(memory, case['id'], [i['sha256'] for i in case['images']])
         return memory
 
+    def activate_experience(self, memory, cid, hashes, kind='success'):
+        payload = {'dataset_hash': 'dataset', 'source_case_id': cid, 'kind': kind,
+                   'episode_id': 'seed-' + cid, 'iteration': 0, 'lesson': '结合当前证据核对病史，避免照搬历史结论',
+                   'conditions': ['已获得当前视觉证据'], 'limitations': ['不能替代未提供检查'],
+                   'evidence_ids': ['evidence-1'],
+                   'evidence': [{'id': 'evidence-1', 'finding': '乳白色区域', 'image_id': 'original-0', 'box': []}],
+                   'failure_stage': 'none', 'lineage_case_ids': [cid], 'lineage_image_hashes': hashes}
+        payload['failure_stage'] = 'none' if kind == 'success' else 'reasoning'
+        event = 'seed-' + cid + ':' + kind
+        ref = memory.experiences.propose(payload, event)
+        memory.experiences.decide(ref, True, event, {'reason': 'fixture source audit'})
+        memory.experiences.promote([ref], 'activate-' + event, {'passed': True})
+
     def test_initial_ten_are_reranked_to_three_and_zero_score_is_excluded(self):
-        memory = self.seed_library(12)
+        memory = self.seed_library(12, reasoning_experiences=True)
         class Ranked(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
@@ -478,7 +505,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(len(first['candidate_ids']), 10)
         self.assertEqual(first['selected_ids'], ['train-109', 'train-108', 'train-107'])
         reasoning = next(p for stage, p, _ in model.calls if stage == 'reasoning')
-        self.assertEqual([p['case_id'] for p in reasoning['related_cases']], first['selected_ids'])
+        self.assertEqual([p['case_id'] for p in reasoning['reference_experiences']], first['selected_ids'])
         self.assertEqual(len(episode['memory_assessments']), 3)
         persisted = {r['case_id']: r['stats']['decay_score'] for r in memory.library.records('lesion')}
         self.assertEqual(persisted['train-100'], 1)  # initial-only, not penalized
@@ -491,13 +518,13 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(related, [])
 
     def test_negative_feedback_changes_next_full_library_selection_before_commit(self):
-        memory = self.seed_library(12)
+        memory = self.seed_library(12, reasoning_experiences=True)
         class Retry(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
                 if stage == 'review' and payload['round'] == 1:
                     value.update(decision='retrieve', requests=['重新选择适用病例'], reason='本轮病例无帮助')
-                if stage == 'retrieval' and payload['round'] == 2:
+                if stage == 'retrieval' and payload.get('round') == 2:
                     scores = {r['case_id']: r['stats']['decay_score'] for r in memory.library.records('lesion')}
                     assert scores['train-100'] == 1, 'feedback was persisted before inference ended'
                 return value
@@ -512,7 +539,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(scores['train-109'], 1)
 
     def test_helpful_reasoning_without_crop_increases_real_score_once(self):
-        memory = self.seed_library(1)
+        memory = self.seed_library(1, reasoning_experiences=True)
         class Helpful(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
@@ -522,16 +549,25 @@ class OfflineTests(unittest.TestCase):
                     if payload['round'] < 3:
                         value.update(decision='reasoning', requests=['核对推导'], reason='补充解释')
                 return value
-        episode = run_episode(public_case(self.rows[0], 'history'), Helpful(('finish',)), memory, self.path / 'helpful')
+        model = Helpful(('finish',))
+        episode = run_episode(public_case(self.rows[0], 'history'), model, memory, self.path / 'helpful')
         self.assertEqual(episode['views'], [])
         self.assertEqual(episode['rounds'], 3)
         self.assertEqual(memory.library.records('lesion')[0]['stats']['decay_score'], 1.1)
         self.assertEqual(memory.library.records('lesion')[0]['stats']['positive'], 1)
         self.assertEqual([s['score_updates'][0]['after'] for s in episode['steps']], [1.1, 1.1, 1.1])
         self.assertEqual(len(episode['memory_assessments']), 1)
+        reasoning_inputs = [p for stage, p, _ in model.calls if stage == 'reasoning']
+        self.assertIsNone(reasoning_inputs[0]['previous_reasoning'])
+        for index, payload in enumerate(reasoning_inputs[1:], 1):
+            self.assertEqual(payload['previous_reasoning'], episode['steps'][index-1]['result'])
+            self.assertEqual(set(payload['previous_reasoning']),
+                             {'etiology', 'treatment', 'evidence', 'limitations', 'uncertainties', 'confidence'})
+            self.assertNotIn('round', payload)
+            self.assertNotIn('remaining_rounds', payload)
 
     def test_latest_clear_verdict_replaces_prior_penalty_without_double_counting(self):
-        memory = self.seed_library(1)
+        memory = self.seed_library(1, reasoning_experiences=True)
         class Reconsidered(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
@@ -549,7 +585,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual((stats['positive'], stats['negative']), (1, 0))
 
     def test_uncertain_contribution_does_not_change_score_or_create_verdict(self):
-        memory = self.seed_library(1)
+        memory = self.seed_library(1, reasoning_experiences=True)
         class Neutral(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
@@ -578,7 +614,7 @@ class OfflineTests(unittest.TestCase):
         self.assertIn('缺少必要检查', episode['final']['uncertainties'])
 
     def test_frozen_scores_can_adapt_within_case_but_reset_for_next_case(self):
-        memory = self.seed_library(12)
+        memory = self.seed_library(12, reasoning_experiences=True)
         snapshot = self.path / 'feedback-frozen.sqlite3'
         backup(memory.path, snapshot)
         before = snapshot.read_bytes()
@@ -755,11 +791,79 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(episode['visual_reviews'], [])
         self.assertFalse(any(stage == 'retrieval' and p['task'] == 'visual' for stage, p, _ in model.calls))
 
+    def test_reasoning_receives_only_original_patient_visual_and_summarized_experiences(self):
+        memory = self.seed_library(1, reasoning_experiences=True)
+        self.activate_experience(memory, '100', [], kind='correction')
+        class Summarized(RegionClient):
+            def complete(self, stage, instruction, payload, images):
+                value = super().complete(stage, instruction, payload, images)
+                if stage == 'retrieval' and payload.get('task') == 'experience_summary':
+                    for row in value['cases']:
+                        for item in [*row['success_experiences'], *row['failure_experiences']]:
+                            item['summary'] = '检索模型压缩总结：' + item['summary']
+                return value
+        model = Summarized()
+        episode = run_episode(public_case(self.rows[0], 'history'), model, memory, self.path / 'reason-input')
+        self.assertEqual(len(episode['views']), 1)
+        _, payload, images = next(c for c in model.calls if c[0] == 'reasoning')
+        self.assertEqual(set(payload), {'patient_text', 'visual_analysis', 'reference_experiences', 'previous_reasoning', 'review_feedback'})
+        self.assertEqual([i['id'] for i in images], ['original-0'])
+        self.assertIsNone(payload['previous_reasoning'])
+        self.assertIsNone(payload['review_feedback'])
+        packet = payload['reference_experiences'][0]
+        self.assertEqual(set(packet), {'case_id', 'success_experiences', 'failure_experiences'})
+        self.assertEqual(len(packet['success_experiences']), 1)
+        self.assertEqual(len(packet['failure_experiences']), 1)
+        for item in [*packet['success_experiences'], *packet['failure_experiences']]:
+            self.assertTrue(item['summary'].startswith('检索模型压缩总结：'))
+            self.assertEqual(item['conditions'], ['已获得当前视觉证据'])
+            self.assertEqual(item['limitations'], ['不能替代未提供检查'])
+        summary_input = next(p for stage, p, _ in model.calls
+                             if stage == 'retrieval' and p.get('task') == 'experience_summary')
+        self.assertEqual(set(summary_input['candidates'][0]), {'case_id', 'experiences'})
+        self.assertTrue(all('evidence' not in e for e in summary_input['candidates'][0]['experiences']))
+        self.assertEqual(len(episode['steps'][0]['delivered_experiences']), 2)
+
+    def test_absent_reasoning_experiences_stay_empty_without_summarizer_fabrication(self):
+        memory = self.seed_library(3)
+        model = RegionClient()
+        episode = run_episode(public_case(self.rows[0], 'history'), model, memory, self.path / 'no-experience')
+        payload = next(p for stage, p, _ in model.calls if stage == 'reasoning')
+        self.assertEqual(len(payload['reference_experiences']), 3)
+        self.assertTrue(all(not p['success_experiences'] and not p['failure_experiences']
+                            for p in payload['reference_experiences']))
+        self.assertFalse(any(stage == 'retrieval' and p.get('task') == 'experience_summary'
+                             for stage, p, _ in model.calls))
+        self.assertEqual(episode['steps'][0]['delivered_experiences'], [])
+        self.assertEqual(episode['steps'][0]['delivered_memories'], [])
+
+    def test_experience_summary_requires_real_case_kind_and_complete_source_coverage(self):
+        source = {'case_id': 'case-a', 'experiences': [
+            {'id': 'success-1', 'version': 2, 'kind': 'success', 'lesson': '原经验',
+             'conditions': ['条件'], 'limitations': ['限制']}]}
+        row = {'case_id': 'case-a', 'success_experiences': [{'experience_id': 'success-1', 'summary': '压缩经验'}],
+               'failure_experiences': []}
+        checked = experience_summary_result({'cases': [row]}, [source])
+        self.assertEqual(checked[0]['success_experiences'][0]['conditions'], ['条件'])
+        for mutation in ('source', 'kind', 'missing', 'case'):
+            bad = deepcopy(row)
+            if mutation == 'source':
+                bad['success_experiences'][0]['experience_id'] = 'invented'
+            elif mutation == 'kind':
+                bad['failure_experiences'] = bad['success_experiences']
+                bad['success_experiences'] = []
+            elif mutation == 'missing':
+                bad['success_experiences'] = []
+            else:
+                bad['case_id'] = 'another-case'
+            with self.assertRaises(ValueError):
+                experience_summary_result({'cases': [bad]}, [source])
+
     def test_low_confidence_approval_retries_with_explanation_instead_of_early_stop(self):
         class Low(ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
-                if stage == 'reasoning' and payload['round'] == 1:
+                if stage == 'reasoning' and sum(s_ == 'reasoning' for s_, _, _ in self.calls) == 1:
                     value['confidence'] = .5
                 return value
         model = Low(('finish',))
@@ -771,6 +875,9 @@ class OfflineTests(unittest.TestCase):
         self.assertTrue(episode['steps'][0]['confidence_guard'])
         retry = [p for stage, p, _ in model.calls if stage == 'reasoning'][1]
         self.assertTrue(retry['review_feedback']['requests'])
+        self.assertEqual(retry['previous_reasoning'], episode['steps'][0]['result'])
+        self.assertNotIn('round', retry)
+        self.assertNotIn('remaining_rounds', retry)
         self.assertEqual(episode['views'], [])
 
     def test_review_cannot_penalize_initial_only_or_duplicate_memories(self):
@@ -825,6 +932,10 @@ class OfflineTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(calls), call_count, 'Resume repeated completed model calls')
                 self.assertEqual(Path(pointer['snapshot']).read_bytes(), before)
+            for stage, payload, images in calls:
+                if stage == 'reasoning' and not payload.get('mode'):
+                    self.assertEqual(set(payload), {'patient_text', 'visual_analysis', 'reference_experiences', 'previous_reasoning', 'review_feedback'})
+                    self.assertEqual(len(images), 1)
             self.assertTrue(all('DO_NOT_SEND_BORDER' not in json.dumps(payload) for _, payload, _ in calls))
             self.assertTrue(all(images for stage, _, images in calls if stage != 'memory_review'))
         finally:

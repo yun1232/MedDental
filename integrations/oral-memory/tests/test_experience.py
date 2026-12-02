@@ -104,7 +104,7 @@ class ExperienceTests(unittest.TestCase):
         self.assertEqual(memory.library.db.execute('SELECT COUNT(*) FROM memory_feedback').fetchone()[0], 0)
 
     def test_offline_review_can_cancel_tentative_online_penalty(self):
-        memory = self.f.seed_library(1)
+        memory = self.f.seed_library(1, reasoning_experiences=True)
         class NeutralAudit(fixture.ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
@@ -195,7 +195,7 @@ class ExperienceTests(unittest.TestCase):
         class Healing(fixture.ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
-                if stage == 'reasoning' and not any(p['experiences'] for p in payload['related_cases']):
+                if stage == 'reasoning' and not any(p['success_experiences'] or p['failure_experiences'] for p in payload['reference_experiences']):
                     value['etiology'] = '氟斑牙'
                 return value
         client = Healing(('finish',))
@@ -226,7 +226,7 @@ class ExperienceTests(unittest.TestCase):
         class Poisoned(fixture.ScriptedClient):
             def complete(self, stage, instruction, payload, images):
                 value = super().complete(stage, instruction, payload, images)
-                if stage == 'reasoning' and any(e['lesson'] == 'bad' for p in payload['related_cases'] for e in p['experiences']):
+                if stage == 'reasoning' and any(e['summary'] == 'bad' for p in payload['reference_experiences'] for e in [*p['success_experiences'], *p['failure_experiences']]):
                     value['etiology'] = '氟斑牙'
                 return value
         result = validate_experiences(0, args, cases, split, config, Poisoned(('finish',)))
