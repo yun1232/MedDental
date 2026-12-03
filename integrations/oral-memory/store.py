@@ -45,6 +45,7 @@ def settings_from_env(env):
             "unused_penalty": float(env.get("ORAL_MEMORY_UNUSED_PENALTY", "0.1")),
             "decay_step": float(env.get("ORAL_MEMORY_DECAY_STEP", "0.1")),
             "decay_floor": float(env.get("ORAL_MEMORY_DECAY_FLOOR", "0")),
+            "decay_ceiling": float(env.get("ORAL_MEMORY_DECAY_CEILING", "2")),
             "max_question_attempts": int(env.get("ORAL_MEMORY_MAX_QUESTION_ATTEMPTS", "2")),
         }
         if not 0 < result["min_phenotype_score"] <= 1:
@@ -58,6 +59,8 @@ def settings_from_env(env):
                 raise ValueError(f"{field} must be finite and in (0,1]")
         if not math.isfinite(result["decay_step"]) or not 0 < result["decay_step"] <= 1 or not math.isfinite(result["decay_floor"]) or not 0 <= result["decay_floor"] <= 1:
             raise ValueError("invalid decay step or floor")
+        if not math.isfinite(result['decay_ceiling']) or result['decay_ceiling'] < max(1, result['decay_floor']):
+            raise ValueError('invalid decay ceiling')
         if not 1 <= result["low_frequency_min_exposures"] <= 100000 or not 1 <= result["max_question_attempts"] <= 10:
             raise ValueError("exposure or question-attempt limit out of bounds")
         return result

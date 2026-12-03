@@ -64,3 +64,10 @@ For actual execution remove `--dry-run`, configure the model API, and use the sa
 - 原生评分仅评价实际提供非空经验的诊断参考；已发生的视觉区域贡献仍按原机制独立评分。源文件完整性检查通过；未运行真实模型质量实验。
 
 - 迭代上下文：首次previous_reasoning/review_feedback均为空；后续只保留最近一轮六项结构化结果及审查修改意见，不嵌套历史输入。三轮重试测试验证该边界。
+
+## Memory v9 verification (2026-12-03)
+
+- Full Python regression suite: 89 tests passed, including new provenance, problem-recall isolation, current applicability, legacy zero-score recovery, bounded feedback, exploration, usage/citation, read-only snapshots, and irrelevant-experience admission checks.
+- Real workbook/image dry-run: both history and clinical modes; 53 valid cases, 34 memory sources, 8 source-independent validation cases, 11 final test cases.
+- Online role order, original/region image policy and reasoning top-level input fields remain unchanged.
+- Individual leave-one-out and final-subset checks add offline validation calls. No real-model API experiment or clinical-benefit claim was run for this change.

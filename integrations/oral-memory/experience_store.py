@@ -83,11 +83,11 @@ class ExperienceStore:
                 result[row['id']] = row
         return list(result.values())
 
-    def exposed(self, source_case_id, current_case, candidate_refs=()):
+    def exposed(self, source_case_id, current_case, candidate_refs=(), rows=None):
         hashes = {i['sha256'] for i in current_case['images']}
         candidate_refs = {(r['id'], r['version']) for r in candidate_refs}
         chosen = {}
-        for row in self.rows():
+        for row in self.rows() if rows is None else rows:
             allowed = row['status'] == 'active' or (row['status'] == 'candidate' and (row['id'], row['version']) in candidate_refs)
             if (not allowed or row['source_case_id'] != source_case_id
                     or current_case['id'] in row['lineage_case_ids']
@@ -99,11 +99,18 @@ class ExperienceStore:
         # Private source/labels/audit payloads never become direct model inputs.
         return [{**{k: r[k] for k in ('id', 'version', 'kind', 'lesson', 'conditions', 'limitations',
                                       'evidence', 'failure_stage', 'source_case_id')},
+                 **{k: r.get(k, '') for k in ('problem', 'operation', 'result')},
+                 'source_verification': r.get('source_verification', 'legacy_unknown'),
                  'admission': 'validation_preview' if (r['id'], r['version']) in candidate_refs else 'validated_active'}
                 for r in chosen.values()]
 
     def promote(self, refs, validation_id, details):
         self.require_write()
+        from memory_usage import experience_reference
+        if (not details.get('passed') or not details.get('subset_gate', {}).get('passed')
+                or any(not details.get('individual_checks', {}).get(experience_reference(ref), {}).get('passed')
+                       for ref in refs)):
+            raise ValueError('Experience activation needs individual attribution and a passed subset gate')
         with self.library.transaction():
             for ref in refs:
                 key = (ref['id'], ref['version'])

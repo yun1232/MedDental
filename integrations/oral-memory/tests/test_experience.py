@@ -79,7 +79,7 @@ class ExperienceTests(unittest.TestCase):
         packets = memory.retrieve(public_case(self.rows[1], 'history'), ['乳白色区域'])
         self.assertEqual(packets[0]['experiences'], [])
         with memory.library.transaction():
-            memory.experiences.promote(result['refs'], 'validation', {'passed': True})
+            memory.experiences.promote(result['refs'], 'validation', fixture.verified_details(result['refs']))
         self.assertEqual(len(memory.retrieve(public_case(self.rows[1], 'history'), ['乳白色区域'])[0]['experiences']), 1)
         self.assertEqual(memory.retrieve(visible, ['乳白色区域']), [])
 
@@ -143,7 +143,7 @@ class ExperienceTests(unittest.TestCase):
         memory = self.f.seed_library(1)
         ref = self.propose(memory, lineage=['100', '1'])
         with memory.library.transaction():
-            memory.experiences.promote([ref], 'validate', {'passed': True})
+            memory.experiences.promote([ref], 'validate', fixture.verified_details([ref]))
         first = memory.retrieve(public_case(self.rows[0], 'history'), ['乳白色区域'])
         other = memory.retrieve(public_case(self.rows[1], 'history'), ['乳白色区域'])
         self.assertEqual(first[0]['experiences'], [])
@@ -220,7 +220,7 @@ class ExperienceTests(unittest.TestCase):
         memory = self.f.seed_library(1)
         old = self.propose(memory, lesson='good')
         with memory.library.transaction():
-            memory.experiences.promote([old], 'old-validation', {'passed': True})
+            memory.experiences.promote([old], 'old-validation', fixture.verified_details([old]))
         new = self.propose(memory, lesson='bad')
         args, cases, split, config, _ = self.validation_setup(memory)
         class Poisoned(fixture.ScriptedClient):

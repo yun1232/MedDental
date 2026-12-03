@@ -128,7 +128,8 @@ class CaseLibrary(MemoryStore):
                      "pathology": {"status": "unknown", "result": "", "source_ref": ""}}
             search_text = value["visual_description"]
         elif category == "experience":
-            value = {**common, "lesion_ids": [lesion_id], "experience_type": "other_oral", "description": " ".join(case["context"])}
+            from memory_facts import background_text
+            value = {**common, "lesion_ids": [lesion_id], "experience_type": "other_oral", "description": background_text(case)}
             search_text = value["description"]
         elif category == "care":
             value = {**common, "lesion_ids": [lesion_id], "care_type": "diagnosis",

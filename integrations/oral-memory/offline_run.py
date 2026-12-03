@@ -16,6 +16,7 @@ from offline_memory import OfflineMemory
 from vision_loop import run_episode
 from evaluation import metrics, agreed
 from experience_learning import harvest, admission
+from memory_usage import experience_reference
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -78,7 +79,7 @@ def prepare(args):
     save(path, split)
     implementation = fingerprint({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                   for p in Path(__file__).parent.glob('*.py')})
-    config = {'version': 8, 'pipeline': 'four-agent-compact-reasoning', 'primary_image': 'first-in-file-order', 'visual_guidance': 'stored-observation-region', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
+    config = {'version': 9, 'pipeline': 'four-agent-compact-reasoning', 'primary_image': 'first-in-file-order', 'visual_guidance': 'stored-observation-region', 'dataset_hash': data_hash, 'input_mode': args.input_mode, 'model': args.model,
               'endpoint_hash': fingerprint(args.base_url), 'max_rounds': args.max_rounds,
               'confidence_threshold': args.confidence_threshold, 'top_k': args.top_k, 'recall_k': args.recall_k,
               'implementation': implementation, 'experience_rounds': args.experience_rounds,
@@ -157,6 +158,7 @@ def train_case(cid, iteration, args, cases, split, config, client, experience_cl
         learning = harvest(visible, cases[cid]['labels'], episode, memory, experience_client or client, work, split['dataset_hash'], iteration)
         episode['confirmed_memory_assessments'] = learning['feedback']
         episode['memory_feedback_persisted'] = learning['status'] != 'no_grounded_evidence'
+        memory.record_usage(episode)
         save(work / 'episode.json', episode)
         prediction = {k: episode['final'][k] for k in ('etiology', 'treatment')}
         value = {'case_id': cid, 'phase': 'train', 'iteration': iteration, 'input_mode': args.input_mode,
@@ -218,26 +220,56 @@ def validate_experiences(iteration, args, cases, split, config, client):
         return result
     work = root / 'validation' / f'round-{iteration}-{uuid.uuid4().hex[:10]}'
     work.mkdir(parents=True)
-    before, after, labels, used = {}, {}, {}, set()
+    def evaluate(name, preview):
+        output = {}
+        for validation_cid in split['experience']['validation']:
+            visible = public_case(cases[validation_cid], args.input_mode)
+            directory = work / name / f'case-{validation_cid}'
+            with contextlib.closing(OfflineMemory(frozen, candidate_refs=preview)) as memory:
+                episode = inference(visible, client, memory, directory, args,
+                                    event_id + ':' + name + ':' + validation_cid)
+            save(directory / 'episode.json', episode)
+            output[validation_cid] = episode
+        return output
+
     try:
-        for cid in split['experience']['validation']:
-            visible = public_case(cases[cid], args.input_mode)
-            labels[cid] = cases[cid]['labels']
-            for name, preview, output in [('baseline', (), before), ('candidate', refs, after)]:
-                directory = work / name / f'case-{cid}'
-                with contextlib.closing(OfflineMemory(frozen, candidate_refs=preview)) as memory:
-                    episode = inference(visible, client, memory, directory, args, event_id + ':' + name + ':' + cid)
-                save(directory / 'episode.json', episode)
-                output[cid] = episode
-                if name == 'candidate':
-                    used.update((e['id'], e['version']) for s in episode['steps'] for e in s['delivered_experiences'])
-                    used.update((e['id'], e['version']) for v in episode['views'] for e in v.get('guidance_experiences', []))
+        labels = {cid: cases[cid]['labels'] for cid in split['experience']['validation']}
+        before = evaluate('baseline', ())
+        after = evaluate('candidate', refs)
+        used = {(e['id'], e['version']) for ep in after.values() for s in ep['steps']
+                for e in s['delivered_experiences']}
+        gate = admission(before, after, labels, args.min_gain_cases)
+        batch_gate = dict(gate)
+        individual_checks, attributable = {}, []
+        if gate['passed']:
+            for index, ref in enumerate(refs):
+                key = experience_reference(ref)
+                if (ref['id'], ref['version']) not in used:
+                    individual_checks[key] = {'passed': False, 'reason': 'not_provided_to_reasoning'}
+                    continue
+                without_refs = [r for r in refs if r != ref]
+                without = before if not without_refs else evaluate(f'without-{index}', without_refs)
+                # Inclusion must make a strict repair with no target/resolution regression.
+                check = admission(without, after, labels, 1)
+                individual_checks[key] = {**check, 'method': 'leave_one_out', 'provided': True}
+                if check['passed']:
+                    attributable.append(ref)
+        activated = []
+        subset_gate = {'passed': False, 'reason': 'no_individually_attributable_experiences'}
+        if attributable:
+            subset = after if attributable == refs else evaluate('attributable-subset', attributable)
+            subset_gate = admission(before, subset, labels, args.min_gain_cases)
+            subset_used = {(e['id'], e['version']) for ep in subset.values() for s in ep['steps']
+                           for e in s['delivered_experiences']}
+            if subset_gate['passed'] and all((r['id'], r['version']) in subset_used for r in attributable):
+                activated = attributable
+            elif subset_gate['passed']:
+                subset_gate.update(passed=False, reason='attributable_subset_not_provided')
+        if gate['passed'] and not activated:
+            gate.update(passed=False, reason=subset_gate['reason'])
         if hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_hash:
             raise RuntimeError('Validation mutated its frozen source snapshot')
-        gate = admission(before, after, labels, args.min_gain_cases)
-        activated = [r for r in refs if (r['id'], r['version']) in used] if gate['passed'] else []
-        if gate['passed'] and not activated:
-            gate.update(passed=False, reason='candidate_experiences_were_not_used')
+        gate.update(batch_gate=batch_gate, individual_checks=individual_checks, subset_gate=subset_gate)
         result.update(gate)
         result.update(activated=activated, source_snapshot_sha256=frozen_hash, work=str(work),
                       paired_results={cid: {'baseline': metrics(before[cid]['final'], labels[cid]),

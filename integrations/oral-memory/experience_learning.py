@@ -7,8 +7,8 @@ from pathlib import Path
 from agents import DATA_RULE, fields, text, strings
 from evaluation import agreed, quality
 
-WRITE = DATA_RULE + '''你是推理智能体，处于本例推理已结束后的离线经验整理模式。此时reference_labels仅用于训练经验整理，不能倒推不存在的图像事实。依据已完成轨迹、视觉智能体的累计证据和实际病例引用，提炼一条可迁移的精炼经验，不输出隐含思维链。kind由系统指定。success说明哪些证据/操作有效；correction说明错误或未解决环节、应核查的证据及纠正方法。答案匹配标签不证明依据正确；未知病因推导或临床事实仍未知。conditions明确适用条件，limitations必须说明局限。evidence_ids只能引用evidence_catalog，不能引用已撤回证据。不要把某病例标签概括成所有相似外观病例的答案。仅返回JSON：{"kind":"success|correction","lesson":"精炼经验与纠正方式","conditions":["适用条件"],"limitations":["限制"],"evidence_ids":["evidence-1"],"failure_stage":"none|visual|retrieval|reasoning|clinical|mixed"}。success的failure_stage必须none；correction不能none。'''
-AUDIT = DATA_RULE + '''你是审查智能体，处于训练病例结束后的离线经验审查模式。检查candidate是否由真实证据支持、是否过度概括、是否把参考标签误当视觉事实。成功经验必须结论匹配且证据支持；纠错经验必须指出实际错误/缺口并给出有条件的纠正方法。不得因知道答案而编造定位、病史或医生推导。approve仅代表来源审查通过，之后仍需其他病例的独立验证；否则reject，或用revise要求改写。evidence_ids引用candidate中的支持证据。另对actual_memory_ids每条恰好给出贡献feedback，复核在线临时评价：helpful/not_helpful必须引用本例evidence_catalog中具体证据，不因整体预测对错而奖惩所有记忆；不明确用uncertain。初筛但未实际采用的病例不能评价。仅返回：{"decision":"approve|revise|reject","reason":"依据或修改要求","evidence_ids":["evidence-1"],"feedback":[{"case_id":"实际采用病例ID","verdict":"helpful|not_helpful|uncertain","reason":"具体贡献依据","evidence_ids":["evidence-1"]}]}。'''
+WRITE = DATA_RULE + '''你是推理智能体，处于本例推理已结束后的离线经验整理模式。此时reference_labels仅用于训练经验整理，不能倒推不存在的图像事实。依据已完成轨迹、视觉智能体的累计证据和实际病例引用，提炼一条可迁移的精炼经验，不输出隐含思维链。kind由系统指定。success说明哪些证据/操作有效；correction说明错误或未解决环节、应核查的证据及纠正方法。答案匹配标签不证明依据正确；未知病因推导或临床事实仍未知。必须填写problem（本例真实问题）、operation（有效或错误操作/拟议改法）、result（实际结果，拟议方法尚未执行时明确未验证）。source_verification为observed或proposed：observed必须有completed_operations支持，operation_ids引用其中ID；尚未执行的纠正方法必须proposed，不能把参考标签当成已验证操作。conditions明确适用条件，limitations必须说明局限。evidence_ids只能引用evidence_catalog，不能引用已撤回证据。不要把某病例标签概括成所有相似外观病例的答案。仅返回JSON：{"kind":"success|correction","lesson":"精炼经验与纠正方式","conditions":["适用条件"],"limitations":["限制"],"evidence_ids":["evidence-1"],"failure_stage":"none|visual|retrieval|reasoning|clinical|mixed","problem":"具体问题","operation":"具体操作或拟议改法","result":"实际结果或未验证说明","source_verification":"observed|proposed","operation_ids":["step:0"]}。success的failure_stage必须none；correction不能none。'''
+AUDIT = DATA_RULE + '''你是审查智能体，处于训练病例结束后的离线经验审查模式。检查candidate的问题—操作—结果是否与completed_operations和证据一致，是否过度概括、是否把参考标签误当视觉事实。source_verification=observed必须对应真实执行记录；拟议纠错只能标proposed。成功经验必须结论匹配且证据支持；纠错经验必须指出实际错误/缺口并给出有条件的纠正方法。不得因知道答案而编造定位、病史或医生推导。approve仅代表来源审查通过，之后仍需其他病例的独立验证；否则reject，或用revise要求改写。evidence_ids引用candidate中的支持证据。另对actual_memory_ids每条恰好给出贡献feedback，复核在线临时评价：helpful/not_helpful必须引用本例evidence_catalog中具体证据，不因整体预测对错而奖惩所有记忆；不明确用uncertain。初筛但未实际采用的病例不能评价。仅返回：{"decision":"approve|revise|reject","reason":"依据或修改要求","evidence_ids":["evidence-1"],"feedback":[{"case_id":"实际采用病例ID","verdict":"helpful|not_helpful|uncertain","reason":"具体贡献依据","evidence_ids":["evidence-1"]}]}。'''
 
 
 def evidence_catalog(visible, episode):
@@ -26,11 +26,22 @@ def used_memories(episode):
         p for v in episode['views'] for p in v['memory_ids']}
 
 
-def draft_result(value, kind, catalog):
-    fields(value, 'kind lesson conditions limitations evidence_ids failure_stage', 'experience draft')
+def draft_result(value, kind, catalog, operations):
+    fields(value, 'kind lesson conditions limitations evidence_ids failure_stage problem operation result source_verification operation_ids', 'experience draft')
     if value['kind'] != kind:
         raise ValueError('Experience kind disagrees with completed-case outcome')
     text(value['lesson'], 'experience lesson')
+    for name in ('problem', 'operation', 'result'):
+        text(value[name], name)
+        if len(value[name]) > 1200:
+            raise ValueError('Experience problem/operation/result must be compact')
+    strings(value['operation_ids'], 'operation IDs')
+    if len(set(value['operation_ids'])) != len(value['operation_ids']) or not set(value['operation_ids']).issubset(operations):
+        raise ValueError('Experience cites absent operations')
+    if value['source_verification'] not in ('observed', 'proposed'):
+        raise ValueError('Invalid experience source verification')
+    if (value['source_verification'] == 'observed' and not value['operation_ids']) or (kind == 'success' and value['source_verification'] != 'observed'):
+        raise ValueError('Observed/success experience needs an actual source operation')
     for key in ('conditions', 'limitations', 'evidence_ids'):
         strings(value[key], key)
         if not value[key]:
@@ -94,17 +105,25 @@ def harvest(visible, labels, episode, memory, client, directory, dataset_hash, i
         if (row['id'], row['version']) in lineage_experiences:
             lineage_ids.update(row['lineage_case_ids'])
             lineage_hashes.update(row['lineage_image_hashes'])
+    operations = {'step:' + str(s['step']): {'id': 'step:' + str(s['step']), 'type': 'reasoning',
+                  'result': s['result'], 'review': {k: s['review'][k] for k in ('decision', 'reason')}}
+                  for s in episode['steps']}
+    operations.update({'view:' + v['id']: {'id': 'view:' + v['id'], 'type': v['kind'],
+                       'guidance_region': v.get('guidance_region'),
+                       'result': next(p['result'] for p in episode['visual_passes'] if p['input_view'] == v['id'])}
+                       for v in episode['views']})
     payload = {'mode': 'experience_write', 'kind': kind, 'patient_text': visible['text'],
                'evidence_catalog': list(catalog.values()), 'visual_summary': episode['final']['visual_summary'],
                'completed_prediction': episode['final'], 'source_status': episode['status'],
                'reference_labels': labels, 'actual_reference_cases': list(packets.values()),
-               'actual_memory_ids': sorted(actual), 'region_history': episode['views']}
+               'actual_memory_ids': sorted(actual), 'region_history': episode['views'],
+               'completed_operations': list(operations.values())}
     images = [{'id': 'original-0', 'kind': 'original', 'path': str(Path(directory) / 'original-0.png')}]
     images += [{k: v for k, v in view.items() if k != 'memory_ids'} for view in episode['views']]
     attempts, refs = [], []
     final_review = None
     for attempt in range(2):
-        draft = draft_result(client.complete('reasoning', WRITE, payload, images), kind, catalog)
+        draft = draft_result(client.complete('reasoning', WRITE, payload, images), kind, catalog, operations)
         stored = {**draft, 'source_case_id': visible['id'], 'dataset_hash': dataset_hash,
                   'iteration': iteration, 'episode_id': episode['episode_id'],
                   'lineage_case_ids': sorted(lineage_ids), 'lineage_image_hashes': sorted(lineage_hashes),

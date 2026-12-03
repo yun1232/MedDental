@@ -25,6 +25,12 @@ from agents import retrieval_result, region_result, reasoning_result, visual_res
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def verified_details(refs):
+    """Explicit synthetic admission evidence for isolated storage/loop fixtures."""
+    return {'passed': True, 'subset_gate': {'passed': True},
+            'individual_checks': {r['id'] + '@' + str(r['version']): {'passed': True} for r in refs}}
+
+
 class ScriptedClient:
     def __init__(self, actions=('crop', 'mask', 'finish')):
         self.actions, self.calls = actions, []
@@ -35,6 +41,11 @@ class ScriptedClient:
             return {'kind': payload['kind'], 'lesson': '根据当前证据核对历史病例差异，避免直接迁移标签',
                     'conditions': ['可见白色区域且有相关既往史'], 'limitations': ['不能替代未提供的检查'],
                     'evidence_ids': [payload['evidence_catalog'][0]['id']],
+                    'problem': '本例可见表征与病因判断之间需要核查',
+                    'operation': '核查当前图像证据后形成预测；纠错建议尚待执行',
+                    'result': '已完成本例预测；错误病例的纠正方法尚未验证',
+                    'source_verification': 'observed' if payload['kind'] == 'success' else 'proposed',
+                    'operation_ids': [payload['completed_operations'][0]['id']],
                     'failure_stage': 'none' if payload['kind'] == 'success' else 'reasoning'}
         if payload.get('mode') == 'experience_audit':
             return {'decision': 'approve', 'reason': '经验与来源一致，仍需独立验证',
@@ -68,10 +79,17 @@ class ScriptedClient:
                     'evidence': ['图片中可见白色区域'], 'uncertainties': []}
         if stage == 'retrieval' and payload.get('task') == 'experience_summary':
             return {'cases': [{'case_id': p['case_id'],
-                               'success_experiences': [{'experience_id': e['id'], 'summary': e['lesson']}
+                               'success_experiences': [{'experience_id': e['id'], 'summary': e['lesson'],
+                                   'applicability': 'applicable' if payload['current_evidence'] else 'uncertain',
+                                   'current_evidence_ids': [payload['current_evidence'][0]['id']] if payload['current_evidence'] else [],
+                                   'current_limitations': ['未提供的条件仍未知']}
                                                        for e in p['experiences'] if e['kind'] == 'success'],
-                               'failure_experiences': [{'experience_id': e['id'], 'summary': e['lesson']}
-                                                       for e in p['experiences'] if e['kind'] == 'correction']}
+                               'failure_experiences': [{'experience_id': e['id'], 'summary': e['lesson'],
+                                   'applicability': 'applicable' if payload['current_evidence'] else 'uncertain',
+                                   'current_evidence_ids': [payload['current_evidence'][0]['id']] if payload['current_evidence'] else [],
+                                   'current_limitations': ['未提供的条件仍未知']}
+                                                       for e in p['experiences'] if e['kind'] == 'correction'],
+                               'skipped_experiences': []}
                               for p in payload['candidates']]}
         if stage == 'retrieval':
             ids = [m['case_id'] for m in payload['candidates']]
@@ -488,7 +506,7 @@ class OfflineTests(unittest.TestCase):
         event = 'seed-' + cid + ':' + kind
         ref = memory.experiences.propose(payload, event)
         memory.experiences.decide(ref, True, event, {'reason': 'fixture source audit'})
-        memory.experiences.promote([ref], 'activate-' + event, {'passed': True})
+        memory.experiences.promote([ref], 'activate-' + event, verified_details([ref]))
 
     def test_initial_ten_are_reranked_to_three_and_zero_score_is_excluded(self):
         memory = self.seed_library(12, reasoning_experiences=True)
@@ -820,7 +838,7 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(item['limitations'], ['不能替代未提供检查'])
         summary_input = next(p for stage, p, _ in model.calls
                              if stage == 'retrieval' and p.get('task') == 'experience_summary')
-        self.assertEqual(set(summary_input['candidates'][0]), {'case_id', 'experiences'})
+        self.assertEqual(set(summary_input['candidates'][0]), {'case_id', 'experiences', 'case_applicability'})
         self.assertTrue(all('evidence' not in e for e in summary_input['candidates'][0]['experiences']))
         self.assertEqual(len(episode['steps'][0]['delivered_experiences']), 2)
 
@@ -841,9 +859,10 @@ class OfflineTests(unittest.TestCase):
         source = {'case_id': 'case-a', 'experiences': [
             {'id': 'success-1', 'version': 2, 'kind': 'success', 'lesson': '原经验',
              'conditions': ['条件'], 'limitations': ['限制']}]}
-        row = {'case_id': 'case-a', 'success_experiences': [{'experience_id': 'success-1', 'summary': '压缩经验'}],
-               'failure_experiences': []}
-        checked = experience_summary_result({'cases': [row]}, [source])
+        row = {'case_id': 'case-a', 'success_experiences': [{'experience_id': 'success-1', 'summary': '压缩经验',
+            'applicability': 'applicable', 'current_evidence_ids': ['text:既往史'], 'current_limitations': []}],
+               'failure_experiences': [], 'skipped_experiences': []}
+        checked = experience_summary_result({'cases': [row]}, [source], {'text:既往史': {'id': 'text:既往史', 'finding': '病史'}})
         self.assertEqual(checked[0]['success_experiences'][0]['conditions'], ['条件'])
         for mutation in ('source', 'kind', 'missing', 'case'):
             bad = deepcopy(row)
@@ -857,7 +876,7 @@ class OfflineTests(unittest.TestCase):
             else:
                 bad['case_id'] = 'another-case'
             with self.assertRaises(ValueError):
-                experience_summary_result({'cases': [bad]}, [source])
+                experience_summary_result({'cases': [bad]}, [source], {'text:既往史': {'id': 'text:既往史', 'finding': '病史'}})
 
     def test_low_confidence_approval_retries_with_explanation_instead_of_early_stop(self):
         class Low(ScriptedClient):

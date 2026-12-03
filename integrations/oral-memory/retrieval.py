@@ -231,11 +231,21 @@ def unified(records, query, settings):
         appearance = appearance or 0
         history = max((text_score(query['patient_experience_query'], r['search_text'])
                        for r in records['experience'] if associated(r, lesion)), default=0)
-        if history <= 0 and (appearance <= 0 or appearance < settings['min_phenotype_score']):
+        experience = text_score(query.get('problem_query', ''), lesion.get('experience_text', ''))
+        if history <= 0 and experience <= 0 and (appearance <= 0 or appearance < settings['min_phenotype_score']):
             continue
-        score = appearance + 0.1 * history
+        score = appearance + 0.1 * history + experience
         candidates.append({'lesion': lesion, 'matching_score': score, 'field_matches': matches,
-                           'phenotype_score': appearance, 'patient_experience_score': history,
+                           'phenotype_score': appearance, 'patient_experience_score': history, 'problem_score': experience,
                            'retrieval_score': score * lesion['stats']['decay_score']})
     candidates.sort(key=lambda item: (-item['retrieval_score'], item['lesion']['case_id']))
-    return candidates[:query['top_k']]
+    limit = query['top_k']
+    selected = candidates[:limit]
+    # One deterministic exploration slot, after the library has actually been exposed.
+    # Candidates still pass the same relevance gate and ordinary model reranking.
+    if limit > 1 and len(candidates) > limit and any(c['lesion']['stats'].get('exposure_count', 0) for c in selected):
+        unseen = min(candidates[limit:], key=lambda c: (c['lesion']['stats'].get('exposure_count', 0),
+                                                      -c['retrieval_score'], c['lesion']['case_id']))
+        if unseen['lesion']['stats'].get('exposure_count', 0) < selected[-1]['lesion']['stats'].get('exposure_count', 0):
+            selected[-1] = unseen
+    return selected

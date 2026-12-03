@@ -87,7 +87,7 @@ class UtilityMixin:
         if protected:
             frequency = "normal"
         return {key: values[key] for key in ("retrieval_count", "exposure_count", "use_count", "positive", "negative", "last_used_at")} | {
-            "utility_score": utility, "decay_score": values["decay_score"], "frequency": frequency, "protected": protected}
+            "utility_score": utility, "decay_score": max(self.settings['decay_floor'], min(self.settings['decay_ceiling'], values['decay_score'])), "frequency": frequency, "protected": protected}
 
     def _ensure_stats(self, ref):
         self.db.execute("INSERT OR IGNORE INTO memory_stats(patient_id,category,record_id,version) VALUES (?,?,?,?)",
@@ -169,13 +169,13 @@ class UtilityMixin:
                 WHERE patient_id=? AND category=? AND record_id=? AND version=?""",
                 (positive, negative, used, used, stamp, self.patient_id, ref["category"], ref["record_id"], ref["version"]))
             if arguments["kind"] in ("not_helpful", "unused_opportunity"):
-                self.db.execute("""UPDATE memory_stats SET decay_score=MAX(?,ROUND(decay_score-?,10))
+                self.db.execute("""UPDATE memory_stats SET decay_score=MAX(?,ROUND(MAX(?,MIN(?,decay_score))-?,10))
                     WHERE patient_id=? AND category=? AND record_id=? AND version=?""",
-                    (self.settings["decay_floor"], self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
+                    (self.settings["decay_floor"], self.settings['decay_floor'], self.settings['decay_ceiling'], self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
             elif arguments["kind"] == "helpful":
-                self.db.execute("""UPDATE memory_stats SET decay_score=ROUND(decay_score+?,10)
+                self.db.execute("""UPDATE memory_stats SET decay_score=MIN(?,ROUND(MAX(?,MIN(?,decay_score))+?,10))
                     WHERE patient_id=? AND category=? AND record_id=? AND version=?""",
-                    (self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
+                    (self.settings['decay_ceiling'], self.settings['decay_floor'], self.settings['decay_ceiling'], self.settings["decay_step"], self.patient_id, ref["category"], ref["record_id"], ref["version"]))
         return {"idempotent": False, "feedback": arguments["kind"]}
 
     def set_frequency(self, arguments):

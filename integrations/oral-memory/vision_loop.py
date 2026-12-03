@@ -3,6 +3,8 @@ import math
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 from batch_data import INPUT_FIELDS, fingerprint
+from memory_usage import experience_reference
+from memory_facts import UNKNOWN
 from agents import (VISUAL, VISUAL_SUMMARY, VISUAL_AUDIT, RETRIEVAL, EXPERIENCE_SUMMARY, REASON, AUDIT,
                     observation_key, visual_review_result, guidance_regions, experience_summary_result,
                     visual_result, retrieval_result, region_result, reasoning_result, audit_result)
@@ -102,6 +104,7 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         related, action = retrieval_result(response, packets, 1, top_k=top_k)
         retrievals.append({'step': step, 'task': 'context', 'questions': questions,
                            'candidate_ids': [p['case_id'] for p in packets], 'related_cases': related,
+                           'candidate_versions': {p['case_id']: p['version'] for p in packets},
                            'selected_ids': [p['case_id'] for p in related],
                            'reranking': response['cases'], 'action': action})
         return related
@@ -193,20 +196,31 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
     def summarize_experiences(related):
         # Whitelist source material: no historical observations, boxes, labels or raw predictions.
         candidates = [{'case_id': p['case_id'],
+                       'case_applicability': {k: p[k] for k in ('similarities', 'differences', 'applicability')},
                        'experiences': [{k: e[k] for k in ('id', 'version', 'kind', 'lesson',
-                                                         'conditions', 'limitations', 'failure_stage')}
+                                                         'conditions', 'limitations', 'failure_stage',
+                                                         'problem', 'operation', 'result', 'source_verification')}
                                        for e in p.get('experiences', [])]} for p in related]
         if not any(p['experiences'] for p in candidates):
             return [{'case_id': p['case_id'], 'success_experiences': [], 'failure_experiences': []}
                     for p in candidates]
+        evidence = {'text:' + k: {'id': 'text:' + k, 'finding': v, 'source': 'patient_text', 'field': k}
+                    for k, v in case['text'].items() if v not in UNKNOWN}
+        evidence.update({'visual:' + str(n): {'id': 'visual:' + str(n), **o, 'source': 'current_visual'}
+                         for n, o in enumerate(current_visual['observations'])})
         payload = {'task': 'experience_summary', 'patient_text': case['text'],
-                   'visual_analysis': current_visual, 'candidates': candidates}
+                   'visual_analysis': current_visual, 'current_evidence': list(evidence.values()),
+                   'questions': list(dict.fromkeys([*current_visual['uncertainties'],
+                       *([u['question'] for u in result['uncertainties']] if result else [])])),
+                   'candidates': candidates}
         key = fingerprint(payload)
         if key not in summary_cache:
-            summaries = experience_summary_result(client.complete('retrieval', EXPERIENCE_SUMMARY,
-                                                  payload, originals), candidates)
+            response = client.complete('retrieval', EXPERIENCE_SUMMARY, payload, originals)
+            summaries = experience_summary_result(response, candidates, evidence)
             summary_cache[key] = summaries
-            experience_summaries.append({'selected_ids': [p['case_id'] for p in related], 'result': summaries})
+            experience_summaries.append({'selected_ids': [p['case_id'] for p in related], 'result': summaries,
+                'skipped': [{'case_id': r['case_id'], 'experiences': r['skipped_experiences']}
+                            for r in response['cases']]})
         return summary_cache[key]
 
     baseline = inspect(0, [], None)
@@ -221,12 +235,17 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
         experience_context = summarize_experiences(context)
         used_cases = {p['case_id'] for p in experience_context
                       if p['success_experiences'] or p['failure_experiences']}
+        provided = [{'id': e['experience_id'], 'version': e['version'], 'case_id': p['case_id']}
+                    for p in experience_context for e in [*p['success_experiences'], *p['failure_experiences']]]
         result = reasoning_result(client.complete('reasoning', REASON,
             {'patient_text': case['text'], 'visual_analysis': current_visual,
              'reference_experiences': experience_context, 'previous_reasoning': result,
              'review_feedback': {k: audit[k] for k in ('decision', 'conflicts', 'requests', 'reason')}
                                 if audit else None}, originals),
-             {o['image_id'] for o in current_visual['observations']} | {'original-0'} | used_cases)
+             {o['image_id'] for o in current_visual['observations']} | {'original-0'} | used_cases |
+             {experience_reference(e) for e in provided} |
+             {'text:' + k for k, v in case['text'].items() if v not in UNKNOWN} |
+             {'visual:' + str(n) for n in range(len(current_visual['observations']))})
         # Region contributions have already been scored from visual novelty; do not overwrite them.
         review_ids = used_cases - visual_contributions.keys()
         audit = audit_result(client.complete('review', AUDIT,
@@ -246,9 +265,7 @@ def run_episode(case, client, memory, directory, max_rounds=4, threshold=0.75, t
                       'visual_pass': len(visual_passes) - 1, 'retrieval_pass': len(retrievals) - 1,
                       'delivered_memories': [p['case_id'] for p in context if p['case_id'] in used_cases],
                       'selected_memories': [p['case_id'] for p in context], 'score_updates': score_updates,
-                      'delivered_experiences': [{'id': e['experience_id'], 'version': e['version']}
-                                                for p in experience_context
-                                                for e in [*p['success_experiences'], *p['failure_experiences']]],
+                      'delivered_experiences': provided,
                       'result': result, 'review': audit, 'model_review': model_review,
                       'confidence_guard': guard, 'route': route})
         if route == 'finish':

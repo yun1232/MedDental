@@ -1,4 +1,4 @@
-# 四智能体：单原图、逐病例区域复查与压缩总结（v8）
+# 四智能体：单原图、逐病例区域复查与压缩总结（v9）
 
 对应 `train.py` / `test.py` 的实际 Python 调用。仍只有视觉、检索、推理、审查四个角色；视觉总结和视觉贡献审查分别复用视觉、审查角色，不增加 agent。
 
@@ -71,8 +71,8 @@ box是对应image_id的0..1000归一化坐标，不可靠时为[]。不再生成
 
 | 审查判断 | 程序判定 | 本例分数 |
 | --- | --- | --- |
-| true且引用了可靠新增/纠正观察 | helpful | 本例初始D＋0.1 |
-| false，无可靠新增 | not_helpful | max(0，本例初始D－0.1) |
+| true且引用了可靠新增/纠正观察 | helpful | min(2.0，本例初始D＋0.1) |
+| false，无可靠新增 | not_helpful | max(0.2，本例初始D－0.1) |
 | null，无法核实 | uncertain | 不新增奖惩 |
 
 措辞变化、猜测、重复旧信息不算新信息；多个区域重复报告同一新增信息，只给首个可靠来源计功。模型不直接生成数值分。沿用原生唯一decay_score，重复审查同一记忆不叠加奖惩；最新明确视觉判断可修正此前判断。
@@ -91,7 +91,7 @@ box是对应image_id的0..1000归一化坐标，不可靠时为[]。不再生成
 
 当前病例隐藏病因/治疗不进入在线四角色。训练只在完整推理结束后持久化病例、评分及离线经验；测试使用只读快照，各病例独立重置临时分。经验来源验证、候选激活和有界失败重访继续沿用 [经验机制](EXPERIENCE.zh.md)。
 
-配置升级为v8，请使用新输出目录，例如runs/compact-v8，不能混用旧v6/v7输出目录。
+配置升级为v8，请使用新输出目录，例如runs/compact-v9，不能混用旧v6/v7/v8输出目录。
 
 ## 代码
 
@@ -99,7 +99,7 @@ box是对应image_id的0..1000归一化坐标，不可靠时为[]。不再生成
 - vision_loop.py：单原图、逐病例区域、两图识别、审查评分、压缩总结和诊断循环。
 - offline_memory.py：原图坐标视觉记忆与原生单分数反馈。
 - experience_learning.py：离线经验审查保留已完成的视觉贡献评分。
-- offline_run.py：配置v8、训练提交、只读测试与恢复。
+- offline_run.py：配置v9、训练提交、只读测试与恢复。
 
 ## 指导区域的来源约束
 
@@ -107,11 +107,11 @@ box是对应image_id的0..1000归一化坐标，不可靠时为[]。不再生成
 
 可执行动作必须返回source_region_index，程序校验它属于本次唯一病例的已定位区域，并将病例ID、版本、区域索引及原始发现/框复制到本例guidance_region记录。该来源随区域结果交给审查，保留“历史记忆区域→当前裁剪→视觉结果→病例评分”的对应关系。视觉模型的两图输入不增加历史病例图片。
 
-## 推理经验总结契约（v8）
+## 推理经验总结契约（v9）
 
-检索角色在选例及视觉总结完成后执行task=experience_summary。总结输入的历史内容只含已暴露经验的id、version、kind、lesson、conditions、limitations、failure_stage，不含病例视觉记录、区域、历史标签或原始预测。success对应成功经验，correction对应失败/纠错经验。
+检索角色在选例及视觉总结完成后执行task=experience_summary。总结输入包含已暴露经验的id、version、kind、lesson、conditions、limitations、failure_stage及问题/操作/结果/来源验证状态，并接收检索的相同点、差异和适用性意见供复核；不传原始病例视觉记录、区域、历史标签或原始预测。success对应成功经验，correction对应失败/纠错经验。
 
-每个选中病例返回case_id、success_experiences、failure_experiences。每条经验返回原experience_id及最多600字summary，程序验证所属病例、经验类别、完整覆盖与无重复，并从源经验复制版本、适用条件和局限。无经验的类别保持[]；全部无经验时不调用总结模型。只提供正式激活经验，验证时允许明确的候选预览，原有来源排除不变。
+总结模型对每个选中病例返回case_id、success_experiences、failure_experiences、skipped_experiences；被跳过的经验及原因只保留在轨迹，不传入推理。提供的经验包含原experience_id、最多600字summary、applicability、current_evidence_ids、current_limitations；applicable必须引用当前患者文本/视觉证据，uncertain必须保留未知条件。程序验证所属病例、经验类别、提供或明确跳过的完整覆盖与无重复，并复制源版本/条件/局限，生成current_applicability。无经验的类别保持[]；全部无经验时不调用总结模型。只提供正式激活经验，验证时允许明确的候选预览，原有来源排除不变。
 
 推理payload为patient_text、visual_analysis、reference_experiences、previous_reasoning、review_feedback，图片列表只有original-0。previous_reasoning只含上一轮六项结构化输出，review_feedback只含decision/conflicts/requests/reason；首次均为null。related_cases、round、remaining_rounds不进入在线推理。输出仍为病因、治疗、来源依据、局限、不确定项及自报置信度。
 

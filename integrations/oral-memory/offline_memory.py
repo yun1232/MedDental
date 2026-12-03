@@ -11,12 +11,14 @@ from retrieval import unified
 from schemas import PHENOTYPE
 from store import settings_from_env
 from experience_store import ExperienceStore
+from memory_facts import patient_facts, experience_text, UNKNOWN
 
 
 class OfflineMemory:
     def __init__(self, path, writable=False, domain='enamel-white-spot', candidate_refs=()):
         self.path, self.writable, self.domain = Path(path).resolve(), writable, domain
-        self.settings = settings_from_env({'ORAL_MEMORY_EXPLORATION_RATE': '0.1'})
+        self.settings = settings_from_env({'ORAL_MEMORY_EXPLORATION_RATE': '0.1',
+                                           'ORAL_MEMORY_DECAY_FLOOR': '0.2', 'ORAL_MEMORY_DECAY_CEILING': '2'})
         if writable:
             self.library = CaseLibrary(self.path, domain, 'doctor', self.settings)
         else:
@@ -57,7 +59,8 @@ class OfflineMemory:
                 continue
             delta = self.settings['decay_step'] * (1 if item['verdict'] == 'helpful' else -1)
             # Repeated judgments of the same case do not repeatedly reward/penalize it.
-            after = max(self.settings['decay_floor'], round(self.score_bases[cid] + delta, 10))
+            after = max(self.settings['decay_floor'], min(self.settings['decay_ceiling'],
+                                                         round(self.score_bases[cid] + delta, 10)))
             prior = self.assessments.get(cid)
             self.assessments[cid] = {**item, 'steps': [*(prior['steps'] if prior else []), step],
                                      'score_before': self.score_bases[cid], 'score_after': after}
@@ -89,23 +92,31 @@ class OfflineMemory:
             eligible[value['case_id']] = value
         records = {category: [r for r in self.library.records(category) if r.get('case_id') in eligible]
                    for category in ('lesion', 'experience', 'care', 'doctor')}
+        experience_rows = {}
+        for row in self.experiences.rows():
+            experience_rows.setdefault(row['source_case_id'], []).append(row)
+        exposed = {cid: self.experiences.exposed(value.get('source_case_id'), case, self.candidate_refs,
+                                               rows=experience_rows.get(value.get('source_case_id'), []))
+                   for cid, value in eligible.items()}
         for record in records['lesion']:
             cid = record['case_id']
             self.score_bases.setdefault(cid, record['stats']['decay_score'])
             record['stats']['decay_score'] = self.score_overrides.get(cid, record['stats']['decay_score'])
-        unknown = {'', '/', '未记录', '不明', '未知', 'unknown'}
-        history = case['text'].get('既往史', '')
-        phenotype = '；'.join([*(v for k, v in case['text'].items() if k != '既往史' and v not in unknown),
+            record['experience_text'] = experience_text(exposed[cid])
+        phenotype = '；'.join([*(v for k, v in case['text'].items() if k != '既往史' and v not in UNKNOWN),
                               *observations, *gaps])
-        query = {'patient_experience_query': history if history not in unknown else '',
-                 'lesion_query': {'text': phenotype}, 'top_k': top_k}
+        query = {'patient_experience_query': '；'.join(v for v in case['text'].values() if v not in UNKNOWN),
+                 'lesion_query': {'text': phenotype},
+                 'problem_query': '；'.join([*(v for v in case['text'].values() if v not in UNKNOWN),
+                                           *observations, *gaps]), 'top_k': top_k}
         packets = []
         for candidate in unified(records, query, self.settings):
             value = eligible[candidate['lesion']['case_id']]
             packets.append({'case_id': value['case_id'], 'version': value['version'],
                             'source_case_id': value.get('source_case_id'),
                             'source_image_hashes': value.get('original_hashes', []),
-                            'experiences': self.experiences.exposed(value.get('source_case_id'), case, self.candidate_refs),
+                            'experiences': exposed[value['case_id']],
+                            'patient_facts': value.get('patient_facts', []),
                             'history': value['context'], 'observations': value['phenotype'],
                             'evidence': value.get('evidence', value['phenotype']),
                             'regions': value['regions'], 'prior_case_labels': value.get('labels', {}),
@@ -117,6 +128,7 @@ class OfflineMemory:
                             'inference_status': value.get('inference_status', 'unknown'),
                             'retrieval_score': candidate['retrieval_score'],
                             'matching_score': candidate['matching_score'],
+                            'problem_score': candidate['problem_score'],
                             'decay': candidate['lesion']['stats']['decay_score'], '_images': value['images']})
         return packets
 
@@ -133,6 +145,8 @@ class OfflineMemory:
     def remember(self, case, episode, dataset_hash, allow_revision=False):
         if not self.writable:
             raise ValueError('Test memory is read-only')
+        source_ref = 'dataset:' + dataset_hash + ':case:' + case['id']
+        facts = patient_facts(case['text'], source_ref)
         case_id = 'train-' + case['id']
         old = self.library.db.execute('SELECT payload FROM cases WHERE id=?', (case_id,)).fetchone()
         if old and not allow_revision:
@@ -169,6 +183,7 @@ class OfflineMemory:
         value = {'case_id': case_id, 'version': version, 'domain': self.domain,
                  'source_case_id': case['id'], 'original_hashes': [i['sha256'] for i in case['images']],
                  'phenotype': list(dict.fromkeys(phenotype)), 'context': [case['text'].get('既往史', '未记录')],
+                 'patient_facts': facts,
                  'evidence': episode['final']['observations'], 'labels': case['labels'],
                  'inference_status': episode['status'],
                  'reference_rationale': None,
@@ -178,7 +193,7 @@ class OfflineMemory:
                                        'limitations': episode['final']['limitations']},
                  'experience': '病因标签：' + case['labels']['病因'] + '；治疗标签：' + case['labels']['治疗方案'],
                  'pitfalls': [], 'outcome': '仅有参考标注，真实疗效未知',
-                 'source_ref': 'dataset:' + dataset_hash + ':case:' + case['id'],
+                 'source_ref': source_ref,
                  'images': images, 'regions': regions, 'review_status': 'dataset_supervised',
                  'supervision': 'offline_labels', 'observation_source': 'model',
                  'features': {k: [] if k == 'tooth_positions' else 'unknown' for k in PHENOTYPE}}
@@ -202,6 +217,26 @@ class OfflineMemory:
                     self.library.db.execute('INSERT OR REPLACE INTO memory_stats (' + ','.join(columns) + ') VALUES (' + ','.join('?' for _ in columns) + ')',
                                             [values[k] for k in columns])
         return {'case_id': case_id, 'version': version}
+
+    def record_usage(self, episode):
+        """Persist source-case usage only after inference; evaluation never writes."""
+        if not self.writable:
+            raise ValueError('Test usage history is read-only')
+        from memory_usage import usage_trace
+        with self.library.transaction():
+            self.library.db.execute('''CREATE TABLE IF NOT EXISTS memory_usage_events (
+                event_id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, stage TEXT NOT NULL,
+                case_id TEXT NOT NULL, version INTEGER, experience_id TEXT,
+                experience_version INTEGER, payload TEXT NOT NULL)''')
+            for index, row in enumerate(usage_trace(episode)):
+                event = hashlib.sha256(f"{episode['episode_id']}:{index}".encode()).hexdigest()
+                payload = json.dumps(row, ensure_ascii=False, sort_keys=True)
+                old = self.library.db.execute('SELECT payload FROM memory_usage_events WHERE event_id=?', (event,)).fetchone()
+                if old and old['payload'] != payload:
+                    raise ValueError('Memory usage event reused with different data')
+                self.library.db.execute('INSERT OR IGNORE INTO memory_usage_events VALUES(?,?,?,?,?,?,?,?)',
+                    (event, episode['episode_id'], row['stage'], row['case_id'], row.get('version'),
+                     row.get('experience_id'), row.get('experience_version'), payload))
 
     def confirm_feedback(self, episode_id, rows):
         """The training-only grounded audit supersedes tentative online verdicts."""
